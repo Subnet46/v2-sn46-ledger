@@ -1,0 +1,29 @@
+[package]
+name = "sn46-ledger"
+description = "The durable ledger: customer money and miner earnings in Postgres (P2, ADR 0015)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sn46-ledger"
+path = "src/main.rs"
+
+[dependencies]
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+# Spool replay reads a dead router's segments with the wallet's own reader (Salvage mode).
+sn46-wallet = { path = "../sn46-wallet" }
+# The ORM (ADR 0015): schema as Rust, typed queries, no hand-written SQL beyond migrations.
+diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "32-column-tables"] }
+# Async Postgres for diesel, pooled with deadpool (16 per process); runs the embedded migrations.
+diesel-async = { version = "0.10", features = ["postgres", "deadpool", "migrations"] }
+# Migrations embedded in the binary and run at start-up.
+diesel_migrations = { version = "2.4", default-features = false }
+# The async runtime diesel-async and the account API run on.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal"] }
+# Module-owned error types (STYLE.md).
+thiserror = "2"

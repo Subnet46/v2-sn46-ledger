@@ -12,6 +12,7 @@ pub mod api;
 pub mod db;
 pub mod error;
 pub mod lease;
+pub mod reconcile;
 pub mod schema;
 pub mod settle;
 pub mod sweep;

@@ -3,6 +3,7 @@
 //!   migrate                  create the roles and run the embedded migrations
 //!   sweep                    one sweeper pass (a systemd timer runs it every minute)
 //!   replay <dir> <router>    replay a dead router's spool, then mark it replayed
+//!   reconcile                recompute every wallet and miner balance; exit 1 on any difference
 //!   api                      serve /account/v1 on SN46_LEDGER_API_ADDR (default 127.0.0.1:8146),
 //!                            with the bearer token in the file SN46_LEDGER_API_TOKEN_FILE
 //!   import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>
@@ -22,7 +23,9 @@ use sn46_log::Level;
 use sn46_log::sink::Logger;
 use sn46_types::ids::{RouterInstance, UnixMillis};
 
-const USAGE: &str = "usage: sn46-ledger migrate | sweep | replay <spool dir> <router> | api | import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>";
+const USAGE: &str = "usage: sn46-ledger migrate | sweep | replay <spool dir> <router> \
+    | reconcile | api \
+    | import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>";
 
 fn now() -> UnixMillis {
     let since =
@@ -85,58 +88,85 @@ async fn run(url: &str, args: &[String], log: &Arc<Logger>) -> Result<bool, Ledg
                 .await?;
             say(&format!("{done:?}"));
         }
-        ["api"] => {
-            let addr =
-                std::env::var("SN46_LEDGER_API_ADDR").unwrap_or_else(|_| "127.0.0.1:8146".into());
-            let token = std::env::var("SN46_LEDGER_API_TOKEN_FILE")
-                .ok()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .map(|t| t.trim().to_string())
-                .filter(|t| t.len() >= 32)
-                .ok_or(LedgerError::Range(
-                    "SN46_LEDGER_API_TOKEN_FILE (a token of 32+ characters)",
-                ))?;
-            let listener = tokio::net::TcpListener::bind(&addr)
-                .await
-                .map_err(|_| LedgerError::Range("SN46_LEDGER_API_ADDR"))?;
-            say(&format!("account api on {addr}"));
-            let ledger = Ledger::connect(url, sn46_ledger::db::POOL_MAX)?;
-            sn46_ledger::api::serve(ledger, listener, token)
-                .await
-                .map_err(|_| LedgerError::Pool("listener".into()))?;
-        }
-        ["import-relay", routerplus, internal, ceiling, canary_out] => {
-            let read = |path: &str| {
-                std::fs::read_to_string(path)
-                    .map(|k| k.trim().to_string())
-                    .map_err(|_| LedgerError::NotFound("key file"))
-            };
-            let Ok(ceiling) = ceiling.parse::<u64>() else { return Ok(false) };
-            let keys = sn46_ledger::account::RelayKeys {
-                routerplus: read(routerplus)?,
-                internal: read(internal)?,
-                ceiling_per_day: ceiling,
-            };
-            // The secret is on disk before the import commits (Codex pass 2, 5).
-            let canary = sn46_ledger::account::key_secret()?;
-            write_secret(canary_out, &canary)?;
-            let ledger = Ledger::connect(url, 2)?;
-            if let Err(e) = ledger.import_relay(&keys, &canary, now()).await {
-                // An error does not prove a rollback: keep the secret unless the ledger says so.
-                match ledger.canary_imported(&canary).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let _ = std::fs::remove_file(canary_out);
-                        return Err(e);
-                    }
-                    Err(_) => return Err(e),
-                }
+        ["reconcile"] => {
+            let at = now();
+            let found = Ledger::connect(url, 2)?.reconcile().await?;
+            for event in &found.events {
+                log.log(at, event);
             }
-            say("imported RouterPlus (label 1), internal (label 2), canary (label 3)");
+            say(&format!(
+                "{} wallets, {} mismatches, {} miners overpaid",
+                found.wallets,
+                found.mismatches.len(),
+                found.miners_overpaid.len()
+            ));
+            if !found.clean() {
+                return Err(LedgerError::Range("reconcile found differences"));
+            }
+        }
+        ["api"] => api(url).await?,
+        ["import-relay", routerplus, internal, ceiling, canary_out] => {
+            let Ok(ceiling) = ceiling.parse::<u64>() else { return Ok(false) };
+            import_relay(url, [routerplus, internal, canary_out], ceiling).await?;
         }
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Serves the account API until the process is stopped.
+async fn api(url: &str) -> Result<(), LedgerError> {
+    let addr = std::env::var("SN46_LEDGER_API_ADDR").unwrap_or_else(|_| "127.0.0.1:8146".into());
+    let token = std::env::var("SN46_LEDGER_API_TOKEN_FILE")
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.len() >= 32)
+        .ok_or(LedgerError::Range("SN46_LEDGER_API_TOKEN_FILE (a token of 32+ characters)"))?;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|_| LedgerError::Range("SN46_LEDGER_API_ADDR"))?;
+    say(&format!("account api on {addr}"));
+    let ledger = Ledger::connect(url, sn46_ledger::db::POOL_MAX)?;
+    sn46_ledger::api::serve(ledger, listener, token)
+        .await
+        .map_err(|_| LedgerError::Pool("listener".into()))
+}
+
+/// The one-off relay import: key secrets read from files, the canary's written to one.
+async fn import_relay(
+    url: &str,
+    [routerplus, internal, canary_out]: [&str; 3],
+    ceiling: u64,
+) -> Result<(), LedgerError> {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .map(|k| k.trim().to_string())
+            .map_err(|_| LedgerError::NotFound("key file"))
+    };
+    let keys = sn46_ledger::account::RelayKeys {
+        routerplus: read(routerplus)?,
+        internal: read(internal)?,
+        ceiling_per_day: ceiling,
+    };
+    // The secret is on disk before the import commits: a failure after it cannot lose the key
+    // (Codex pass 2, 5). The file goes only when the ledger shows the import rolled back
+    // (Codex pass 3, 4): an unknown outcome keeps it.
+    let canary = sn46_ledger::account::key_secret()?;
+    write_secret(canary_out, &canary)?;
+    let ledger = Ledger::connect(url, 2)?;
+    if let Err(e) = ledger.import_relay(&keys, &canary, now()).await {
+        match ledger.canary_imported(&canary).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = std::fs::remove_file(canary_out);
+                return Err(e);
+            }
+            Err(_) => return Err(e),
+        }
+    }
+    say("imported RouterPlus (label 1), internal (label 2), canary (label 3)");
+    Ok(())
 }
 
 /// Writes a secret to a new file only its owner can read.
@@ -148,5 +178,6 @@ fn write_secret(path: &str, secret: &str) -> Result<(), LedgerError> {
         .mode(0o600)
         .open(path)
         .map_err(|_| LedgerError::Range("canary key out: an absent path"))?;
-    file.write_all(secret.as_bytes()).map_err(|_| LedgerError::Range("canary key out"))
+    file.write_all(secret.as_bytes()).map_err(|_| LedgerError::Range("canary key out"))?;
+    file.sync_all().map_err(|_| LedgerError::Range("canary key out"))
 }

@@ -1,0 +1,328 @@
+//! The account API (`/account/v1`, PRD P2): v1's paths and field names for what sn46-web needs —
+//! customers, keys, deposits once per reference, balances and usage per day. Behind its own
+//! bearer token, compared in constant time; on loopback or behind HAProxy.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Method, Request, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sn46_types::ids::{CustomerId, KeyId, UnixMillis};
+use tokio::net::TcpListener;
+
+use crate::account::{Billing, Deposit, DepositKind, Deposited, NewCustomer, PotView};
+use crate::{Ledger, LedgerError};
+
+/// Largest request body.
+pub const BODY_BYTES_MAX: usize = 64 * 1024;
+/// Most connections served at once.
+pub const CONNECTIONS_MAX: usize = 256;
+
+type Reply = Response<Full<Bytes>>;
+
+/// One request below `/account/v1/customers/{id}`.
+struct Call<'a> {
+    method: &'a Method,
+    customer: CustomerId,
+    rest: &'a [&'a str],
+    body: &'a Bytes,
+    query: &'a str,
+}
+
+struct Api {
+    ledger: Ledger,
+    token: Vec<u8>,
+    body_timeout: std::time::Duration,
+}
+
+fn now() -> UnixMillis {
+    let since =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    UnixMillis::new(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn reply(status: StatusCode, body: &Value) -> Reply {
+    let mut out = Response::new(Full::new(Bytes::from(body.to_string())));
+    *out.status_mut() = status;
+    out.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    out
+}
+
+fn detail(status: StatusCode, text: &str) -> Reply {
+    reply(status, &json!({ "detail": text }))
+}
+
+fn failure(error: &LedgerError) -> Reply {
+    match error {
+        LedgerError::NotFound(what) => detail(StatusCode::NOT_FOUND, &format!("{what} not found")),
+        LedgerError::NotYours(what) => detail(StatusCode::CONFLICT, &format!("{what} conflicts")),
+        LedgerError::Range(what) => {
+            detail(StatusCode::UNPROCESSABLE_ENTITY, &format!("invalid {what}"))
+        }
+        LedgerError::Insufficient => detail(StatusCode::CONFLICT, "insufficient balance"),
+        _ => detail(StatusCode::SERVICE_UNAVAILABLE, "ledger unavailable"),
+    }
+}
+
+/// How long a client may take (Codex pass 2, 6): a connection that sends nothing, or never
+/// finishes its request, does not hold one of the `CONNECTIONS_MAX` places for long.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// To send a request's headers.
+    pub header_timeout: std::time::Duration,
+    /// To send a request's body.
+    pub body_timeout: std::time::Duration,
+    /// For one connection, however many requests it carries.
+    pub connection_max: std::time::Duration,
+}
+
+impl Limits {
+    pub const DEFAULT: Self = Self {
+        header_timeout: std::time::Duration::from_secs(10),
+        body_timeout: std::time::Duration::from_secs(10),
+        connection_max: std::time::Duration::from_secs(120),
+    };
+}
+
+/// Serves the account API on `listener` with the default limits until the task is dropped.
+pub async fn serve(ledger: Ledger, listener: TcpListener, token: String) -> std::io::Result<()> {
+    serve_with(ledger, listener, token, Limits::DEFAULT).await
+}
+
+/// Serves the account API on `listener` with `limits` until the task is dropped.
+pub async fn serve_with(
+    ledger: Ledger,
+    listener: TcpListener,
+    token: String,
+    limits: Limits,
+) -> std::io::Result<()> {
+    debug_assert!(token.len() >= 32, "an API token of at least 32 characters");
+    let api =
+        Arc::new(Api { ledger, token: token.into_bytes(), body_timeout: limits.body_timeout });
+    let gate = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_MAX));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let Ok(permit) = gate.clone().acquire_owned().await else { return Ok(()) };
+        let api = api.clone();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| {
+                let api = api.clone();
+                async move { Ok::<_, Infallible>(api.handle(req).await) }
+            });
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let connection = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(limits.header_timeout)
+                .serve_connection(io, service);
+            let _ = tokio::time::timeout(limits.connection_max, connection).await;
+            drop(permit);
+        });
+    }
+}
+
+impl Api {
+    fn authorised(&self, req: &Request<Incoming>) -> bool {
+        let Some(given) =
+            req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let Some(given) = given.strip_prefix("Bearer ") else { return false };
+        aws_lc_rs::constant_time::verify_slices_are_equal(given.as_bytes(), &self.token).is_ok()
+    }
+
+    async fn handle(&self, req: Request<Incoming>) -> Reply {
+        if !self.authorised(&req) {
+            return detail(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
+        let Some(rest) = path.strip_prefix("/account/v1/customers") else {
+            return detail(StatusCode::NOT_FOUND, "no such route");
+        };
+        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+        let reading = Limited::new(req.into_body(), BODY_BYTES_MAX).collect();
+        let body = match tokio::time::timeout(self.body_timeout, reading).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return detail(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
+            Err(_) => return detail(StatusCode::REQUEST_TIMEOUT, "body too slow"),
+        };
+        if parts.is_empty() {
+            return if method == Method::POST {
+                self.create(&body).await
+            } else {
+                detail(StatusCode::METHOD_NOT_ALLOWED, "method")
+            };
+        }
+        let Some(customer) =
+            parts.first().and_then(|id| id.parse::<u64>().ok()).map(CustomerId::new)
+        else {
+            return detail(StatusCode::NOT_FOUND, "no such customer");
+        };
+        let rest = parts.get(1..).unwrap_or_default();
+        self.route(Call { method: &method, customer, rest, body: &body, query: &query }).await
+    }
+
+    async fn route(&self, call: Call<'_>) -> Reply {
+        let Call { method, customer, rest, body, query } = call;
+        match (method, rest) {
+            (&Method::GET, [] | ["credit"]) => self.pots(customer).await,
+            (&Method::POST, ["keys"]) => match self.ledger.issue_key(customer, now()).await {
+                Ok((key_id, key)) => reply(
+                    StatusCode::CREATED,
+                    &json!({ "key_id": key_id.get().to_string(), "key": key }),
+                ),
+                Err(e) => failure(&e),
+            },
+            (&Method::POST, ["keys", "import"]) => self.import(customer, body).await,
+            (&Method::DELETE, ["keys", key]) => {
+                let Ok(key) = key.parse::<u64>() else {
+                    return detail(StatusCode::NOT_FOUND, "no such key");
+                };
+                match self.ledger.revoke_key(customer, KeyId::new(key), now()).await {
+                    Ok(()) => reply(StatusCode::OK, &json!({ "revoked": true })),
+                    Err(e) => failure(&e),
+                }
+            }
+            (&Method::POST, ["credit"]) => self.credit(customer, body).await,
+            (&Method::GET, ["usage"]) => self.usage(customer, query).await,
+            _ => detail(StatusCode::NOT_FOUND, "no such route"),
+        }
+    }
+
+    async fn create(&self, body: &Bytes) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Asked {
+            billing: String,
+            label: Option<u16>,
+            ceiling_per_day_units: Option<String>,
+        }
+        let Ok(asked) = serde_json::from_slice::<Asked>(body) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid customer");
+        };
+        let Some(billing) = Billing::parse(&asked.billing) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid billing");
+        };
+        let ceiling = match asked.ceiling_per_day_units.map(|c| c.parse::<u64>()) {
+            None => None,
+            Some(Ok(c)) => Some(c),
+            Some(Err(_)) => return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid ceiling"),
+        };
+        let new = NewCustomer { billing, label: asked.label, ceiling_per_day: ceiling, now: now() };
+        match self.ledger.create_customer(new).await {
+            Ok((id, label)) => reply(
+                StatusCode::CREATED,
+                &json!({ "customer_id": id.get().to_string(), "label": label }),
+            ),
+            Err(e) => failure(&e),
+        }
+    }
+
+    async fn import(&self, customer: CustomerId, body: &Bytes) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Asked {
+            key: String,
+        }
+        let Ok(asked) = serde_json::from_slice::<Asked>(body) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid key");
+        };
+        if !(16..=256).contains(&asked.key.len()) {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid key");
+        }
+        match self.ledger.import_key(customer, &asked.key, now()).await {
+            Ok(key_id) => {
+                reply(StatusCode::CREATED, &json!({ "key_id": key_id.get().to_string() }))
+            }
+            Err(LedgerError::Db(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::UniqueViolation,
+                _,
+            ))) => detail(StatusCode::CONFLICT, "key already imported"),
+            Err(e) => failure(&e),
+        }
+    }
+
+    async fn credit(&self, customer: CustomerId, body: &Bytes) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Asked {
+            kind: String,
+            /// A decimal string of units (10^-10 USD), as in v1: JSON numbers lose precision.
+            amount_units: String,
+            reference: String,
+        }
+        let Ok(asked) = serde_json::from_slice::<Asked>(body) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid credit");
+        };
+        let (Some(kind), Ok(amount)) =
+            (DepositKind::parse(&asked.kind), asked.amount_units.parse::<i64>())
+        else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid credit");
+        };
+        let d = Deposit { customer, kind, amount, reference: asked.reference, at: now() };
+        match self.ledger.deposit(d).await {
+            Ok(Deposited::Recorded) => reply(StatusCode::CREATED, &json!({ "repeated": false })),
+            Ok(Deposited::Repeated) => reply(StatusCode::OK, &json!({ "repeated": true })),
+            Err(e) => failure(&e),
+        }
+    }
+
+    async fn pots(&self, customer: CustomerId) -> Reply {
+        match self.ledger.pots(customer, now()).await {
+            Ok(pots) if pots.is_empty() => detail(StatusCode::NOT_FOUND, "no such customer"),
+            Ok(pots) => reply(
+                StatusCode::OK,
+                &json!({
+                    "customer_id": customer.get().to_string(),
+                    "pots": pots.iter().map(pot_json).collect::<Vec<_>>(),
+                }),
+            ),
+            Err(e) => failure(&e),
+        }
+    }
+
+    async fn usage(&self, customer: CustomerId, query: &str) -> Reply {
+        let get = |name: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        let (Some(from), Some(days)) = (get("from_day"), get("days")) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "from_day and days are required");
+        };
+        let Ok(days) = u32::try_from(days) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid days");
+        };
+        match self.ledger.usage(customer, from, days).await {
+            Ok(rows) => reply(
+                StatusCode::OK,
+                &json!({ "days": rows.iter().map(|d| json!({
+                "day": d.day, "requests": d.requests,
+                "charged_units": d.charged.to_string(), "collected_units": d.collected.to_string(),
+            })).collect::<Vec<_>>() }),
+            ),
+            Err(e) => failure(&e),
+        }
+    }
+}
+
+fn pot_json(p: &PotView) -> Value {
+    json!({
+        "pot": format!("{:?}", p.funding).to_lowercase(),
+        "cash_units": p.cash.to_string(),
+        "leased_units": p.leased.to_string(),
+        "held_units": p.held_direct.to_string(),
+        "free_units": p.free.to_string(),
+        "ceiling_per_day_units": p.ceiling_per_day.map(|c| c.to_string()),
+    })
+}

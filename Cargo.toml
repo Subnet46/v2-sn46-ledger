@@ -24,6 +24,22 @@ diesel-async = { version = "0.10", features = ["postgres", "deadpool", "migratio
 # Migrations embedded in the binary and run at start-up.
 diesel_migrations = { version = "2.4", default-features = false }
 # The async runtime diesel-async and the account API run on.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync"] }
 # Module-owned error types (STYLE.md).
 thiserror = "2"
+# The account API's HTTP server (PRD P2: hyper, on loopback or behind HAProxy).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+# Reading a usage range as a stream (diesel-async's `load_stream`).
+futures-util = { version = "0.3", default-features = false }
+# The account API's JSON bodies, v1-shaped.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The one crypto provider (ADR 0020): key secrets from the system RNG, SHA-256 of keys,
+# constant-time comparison of the API token.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# The account API tests read its JSON answers.
+serde_json = "1"

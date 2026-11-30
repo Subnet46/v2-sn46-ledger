@@ -18,6 +18,9 @@ pub enum LedgerError {
     /// The row exists but does not belong to the caller (a lease of another router or customer).
     #[error("not yours: {0}")]
     NotYours(&'static str),
+    /// A lock another transaction holds did not come free in time.
+    #[error("busy: {0}")]
+    Busy(&'static str),
     /// The wallet cannot cover the hold.
     #[error("insufficient balance")]
     Insufficient,

@@ -99,3 +99,104 @@ impl TestDb {
             .await;
     }
 }
+
+use sn46_types::ids::{
+    AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId,
+    RouterInstance, SlotId, SlotNo, Uid, UnixMillis,
+};
+use sn46_types::money::Funding;
+use sn46_types::outcome::Served;
+use sn46_types::record::{HedgeRole, LeasePart, SettlementFields, SettlementRecord};
+use sn46_types::request::Caller;
+use sn46_types::units::{Amount, TokenCounts, Tokens, Units};
+
+/// A settlement to build for a test: a miner's completed answer by default.
+#[derive(Debug, Clone, Copy)]
+pub struct Rec {
+    pub request: u128,
+    pub attempt: u8,
+    pub router: u16,
+    pub customer: u64,
+    pub funding: Funding,
+    pub held: u64,
+    pub priced: u64,
+    pub owed: u64,
+    /// (token, amount) per lease part; the amounts add up to the charge, or none at all.
+    pub parts: [(u64, u64); 2],
+    pub uid: Option<u16>,
+    pub hedge: HedgeRole,
+}
+
+impl Default for Rec {
+    fn default() -> Self {
+        Self {
+            request: 1,
+            attempt: 1,
+            router: 1,
+            customer: 1,
+            funding: Funding::Cash,
+            held: 0,
+            priced: 0,
+            owed: 0,
+            parts: [(0, 0), (0, 0)],
+            uid: Some(5),
+            hedge: HedgeRole::None,
+        }
+    }
+}
+
+impl Rec {
+    pub fn build(self) -> SettlementRecord {
+        let charge = |u| Amount::new(Units::new(u));
+        let charged = self.priced.min(self.held);
+        let (payee, slot) = match self.uid {
+            Some(uid) => (
+                Payee::Uid(Uid::new(uid)),
+                Some(SlotId {
+                    hotkey: Hotkey::from_public_key([7; 32]),
+                    no: SlotNo::new(1).unwrap(),
+                }),
+            ),
+            None => (Payee::House, None),
+        };
+        let part = |(token, amount): (u64, u64)| LeasePart { token, amount: charge(amount) };
+        let tokens =
+            Tokens::new(TokenCounts { prompt: 100, cached: 0, completion: 10, reasoning: 0 })
+                .unwrap();
+        SettlementRecord::new(SettlementFields {
+            request: RequestId::from_random(self.request),
+            caller: Caller { customer: CustomerId::new(self.customer), key: KeyId::new(1) },
+            held: charge(self.held),
+            priced: charge(self.priced),
+            charged: charge(charged),
+            shortfall: charge(self.priced - charged),
+            owed: Amount::new(Units::new(self.owed)),
+            parts: [part(self.parts[0]), part(self.parts[1])],
+            // A hedge's loser was cut by the router when the winner's first token came: paid by
+            // us, never charged to the customer (ADR 0014).
+            served: if self.hedge == HedgeRole::Loser {
+                Served::Interrupted {
+                    side: sn46_types::outcome::FaultSide::Router,
+                    delivered: tokens,
+                }
+            } else {
+                Served::Completed { provider: tokens, ours: None }
+            },
+            funding: self.funding,
+            attempt: AttemptNo::from_wire(self.attempt).unwrap(),
+            router: RouterInstance::new(self.router),
+            payee,
+            slot,
+            group: 0,
+            provider: Provider::DeepInfra,
+            model: Model::DeepSeekV41Flash,
+            rate_version: RateVersion::new(1),
+            ttft_ms: 300,
+            tokens_per_sec: 80,
+            hedge: self.hedge,
+            recovered: false,
+            at: UnixMillis::new(1_800_000_000_000),
+        })
+        .unwrap()
+    }
+}

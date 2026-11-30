@@ -225,6 +225,30 @@ impl Ledger {
         conn.transaction(async |conn| settle(conn, batch, now).await).await
     }
 
+    /// Which of these attempts the journal already holds, in the same order (a router's
+    /// completion recovery asks before it offers anything, so only the missing are recovered).
+    pub async fn settled(
+        &self,
+        attempts: &[(sn46_types::ids::RequestId, sn46_types::ids::AttemptNo)],
+    ) -> Result<Vec<bool>, LedgerError> {
+        if attempts.len() > BATCH_MAX {
+            return Err(LedgerError::Range("attempts"));
+        }
+        let requests: Vec<Vec<u8>> = attempts.iter().map(|(r, _)| r.to_bytes().to_vec()).collect();
+        let mut conn = self.conn().await?;
+        let present: BTreeSet<(Vec<u8>, i16)> = settlements::table
+            .filter(settlements::request.eq_any(&requests))
+            .select((settlements::request, settlements::attempt))
+            .load::<(Vec<u8>, i16)>(&mut conn)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(attempts
+            .iter()
+            .map(|(r, a)| present.contains(&(r.to_bytes().to_vec(), i16::from(a.get()))))
+            .collect())
+    }
+
     /// The highest sequence number below which every settlement is committed. Waits, for an
     /// instant, until no settling transaction is in flight.
     pub async fn epoch_watermark(&self) -> Result<u64, LedgerError> {

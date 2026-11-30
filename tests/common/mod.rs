@@ -65,6 +65,31 @@ impl TestDb {
         diesel::sql_query(statement).execute(&mut conn).await
     }
 
+    /// A customer with one wallet: `cash` units, or a daily `ceiling` for an invoiced one.
+    pub async fn customer(&self, id: u64, billing: &str, pot: u8, cash: u64, ceiling: Option<u64>) {
+        let _ = self
+            .sql(&format!("INSERT INTO ledger.customers VALUES ({id}, {id}, '{billing}', 0) ON CONFLICT DO NOTHING"))
+            .await;
+        let ceiling = ceiling.map_or("NULL".to_string(), |c| c.to_string());
+        self.sql(&format!(
+            "INSERT INTO ledger.wallets (customer, pot, cash, ceiling_per_day) VALUES ({id}, {pot}, {cash}, {ceiling})"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// One BIGINT from a query returning one row with one column named `v`.
+    pub async fn value(&self, query: &str) -> i64 {
+        #[derive(diesel::QueryableByName)]
+        struct V {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            v: i64,
+        }
+        let mut conn = self.raw().await;
+        let rows: Vec<V> = diesel::sql_query(query).load(&mut conn).await.unwrap();
+        rows[0].v
+    }
+
     /// Drops the database. Call at the end of a test; a failed test leaves it for inspection.
     pub async fn finish(self) {
         drop(self.ledger);

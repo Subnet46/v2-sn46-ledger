@@ -242,6 +242,19 @@ impl Ledger {
             .transpose()
     }
 
+    /// The customer's label: the number the access line writes as `k=` (the v1 relay's client
+    /// label; RouterPlus is 1). `None` for a customer without one.
+    pub async fn label_of(&self, customer: CustomerId) -> Result<Option<u16>, LedgerError> {
+        let mut conn = self.conn().await?;
+        let found: Option<i32> = customers::table
+            .filter(customers::id.eq(customer_db(customer)?))
+            .select(customers::label)
+            .first(&mut conn)
+            .await
+            .optional()?;
+        found.map(|l| u16::try_from(l).map_err(|_| LedgerError::Range("label"))).transpose()
+    }
+
     /// Applies a deposit once per reference. A reversal may not take back money leased or held.
     pub async fn deposit(&self, d: Deposit) -> Result<Deposited, LedgerError> {
         let ok = match d.kind {

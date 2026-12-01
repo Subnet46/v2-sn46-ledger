@@ -76,6 +76,19 @@ impl Ledger {
         Ok(out)
     }
 
+    /// A restarting router's own leases from its earlier boots, closed once its spool is replayed
+    /// (it has taken none in this boot yet): their remaining money goes back to the wallets, as
+    /// the sweeper would do for a dead router, so a router that comes back before the sweeper
+    /// sees it dead strands nothing. Refused while the spool is not marked replayed.
+    pub async fn reclaim_own(
+        &self,
+        router: RouterInstance,
+        now: UnixMillis,
+    ) -> Result<Swept, LedgerError> {
+        let mut conn = self.conn().await?;
+        conn.transaction(async |conn| reclaim_router(conn, router, now).await).await
+    }
+
     /// Replays a dead router's spool directory, record by record in order (settles in batches,
     /// returns one by one), then marks the router replayed. Idempotent: run it twice and the second
     /// run settles nothing.
@@ -279,6 +292,66 @@ async fn reclaim(conn: &mut AsyncPgConnection, now: UnixMillis) -> Result<Swept,
             router: router_id(router)?,
             leases: count,
             amount: Charge::new(from_db(amount)?),
+        });
+    }
+    Ok(out)
+}
+
+async fn reclaim_router(
+    conn: &mut AsyncPgConnection,
+    router: RouterInstance,
+    now: UnixMillis,
+) -> Result<Swept, LedgerError> {
+    let instance = i32::from(router.get());
+    debug_assert!(millis(now).is_ok());
+    let replayed: Option<i64> = routers::table
+        .find(instance)
+        .select(routers::spool_replayed_ms)
+        .for_update()
+        .first(conn)
+        .await?;
+    if replayed.is_none() {
+        return Err(LedgerError::NotYours("the spool is not replayed"));
+    }
+    let open: Vec<OpenLease> = leases::table
+        .filter(leases::closed.eq(false).and(leases::router.eq(instance)))
+        .order(leases::id)
+        .select((
+            leases::id,
+            leases::router,
+            leases::customer,
+            leases::pot,
+            leases::remaining,
+            leases::returned,
+        ))
+        .for_update()
+        .load(conn)
+        .await?;
+    let mut out = Swept::default();
+    let mut freed: BTreeMap<(i64, i16), i64> = BTreeMap::new();
+    let mut total = 0i64;
+    for lease in &open {
+        close(conn, lease).await?;
+        let slot = freed.entry((lease.customer, lease.pot)).or_default();
+        *slot = slot.saturating_add(lease.remaining);
+        total = total.saturating_add(lease.remaining);
+    }
+    for ((customer, pot), amount) in &freed {
+        let wallet = lock_wallet(conn, *customer, *pot).await?;
+        let leased = wallet.leased.saturating_sub(*amount);
+        diesel::update(wallets::table.find((customer, pot)))
+            .set(wallets::leased.eq(leased))
+            .execute(conn)
+            .await?;
+    }
+    if !open.is_empty() {
+        let count = u32::try_from(open.len()).unwrap_or(u32::MAX);
+        out.reclaimed_leases = count;
+        out.reclaimed = from_db(total)?;
+        out.events.push(LedgerEvent::SweepReclaimed {
+            router,
+            leases: count,
+            amount: Charge::new(from_db(total)?),
         });
     }
     Ok(out)

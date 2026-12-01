@@ -223,3 +223,27 @@ async fn a_stale_direct_hold_is_released() {
     assert_eq!(db.value("SELECT held_direct AS v FROM ledger.wallets").await, 0);
     db.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_router_takes_back_its_earlier_leases_after_replay_though_it_beats_again() {
+    let Some(db) = TestDb::new("sweep_reclaim_own").await else { return };
+    db.customer(1, "prepaid", 1, 10 * USD, None).await;
+    lease_on(&db, 1, 2 * USD, 1, NOW).await;
+    // The router restarts at once and beats: the sweeper never sees it dead.
+    let back = UnixMillis::new(NOW + 5_000);
+    db.ledger.router_heartbeat(RouterInstance::new(1), back).await.unwrap();
+    let refused = db.ledger.reclaim_own(RouterInstance::new(1), back).await;
+    assert!(refused.is_err(), "not before its spool is replayed");
+    let dir = std::env::temp_dir().join(format!("sn46-ledger-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(db.ledger.replay(&dir, RouterInstance::new(1), back).await.unwrap().complete);
+    let swept = db.ledger.sweep(UnixMillis::new(NOW + 6_000)).await.unwrap();
+    assert_eq!(swept.reclaimed_leases, 0, "a live router: the sweeper leaves it");
+    let own = db.ledger.reclaim_own(RouterInstance::new(1), back).await.unwrap();
+    assert_eq!((own.reclaimed_leases, own.reclaimed), (1, Units::new(2 * USD)));
+    assert_eq!(db.value("SELECT leased AS v FROM ledger.wallets").await, 0);
+    let again = db.ledger.reclaim_own(RouterInstance::new(1), back).await.unwrap();
+    assert_eq!(again.reclaimed_leases, 0, "closed leases are not taken twice");
+    std::fs::remove_dir_all(&dir).unwrap();
+    db.finish().await;
+}

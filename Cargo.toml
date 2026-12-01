@@ -13,10 +13,10 @@ name = "sn46-ledger"
 path = "src/main.rs"
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
-sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 # Spool replay reads a dead router's segments with the wallet's own reader (Salvage mode).
-sn46-wallet = { path = "../sn46-wallet" }
+sn46-wallet = { git = "ssh://git@github.com/Subnet46/v2-sn46-wallet.git", rev = "241d080a908d0fe04ed394fdeb3f9b59e9e45256" }
 # The ORM (ADR 0015): schema as Rust, typed queries, no hand-written SQL beyond migrations.
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "32-column-tables"] }
 # Async Postgres for diesel, pooled with deadpool (16 per process); runs the embedded migrations.
@@ -43,3 +43,43 @@ aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sy
 [dev-dependencies]
 # The account API tests read its JSON answers.
 serde_json = "1"
+
+# This crate is its own repo (ADR 0023): the workspace settings sn46-shared's root carries.
+[workspace]
+resolver = "3"
+exclude = ["fuzz", "reference", "alloc-check"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+# TigerStyle: every warning matters, at the strictest setting we can keep clean.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+too_many_lines = "deny"
+too_many_arguments = "deny"
+disallowed_macros = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cognitive_complexity = "warn"
+
+# The canary build (L4, ADR 0010): release code with debug assertions and overflow checks on, run
+# on one router and in the dev proxy image, so assertions meet real traffic. A tripped assertion
+# fails one request, never the process.
+[profile.canary]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+panic = "unwind"

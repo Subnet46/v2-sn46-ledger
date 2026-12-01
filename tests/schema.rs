@@ -91,3 +91,18 @@ fn col(table: &str) -> &'static str {
         _ => unreachable!(),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_reads_the_settlements_timings_and_payee_hotkey_only() {
+    let Some(db) = TestDb::new("control_role").await else { return };
+    // The speed job attributes samples by the payee's hotkey, not its uid (Codex pass 1).
+    db.as_role(
+        "sn46_control",
+        "SELECT at_ms, provider, ttft_ms, tokens_per_sec, payee_uid, payee_hotkey \
+         FROM ledger.settlements",
+    )
+    .await
+    .unwrap();
+    assert!(db.as_role("sn46_control", "SELECT * FROM ledger.settlements").await.is_err());
+    db.finish().await;
+}

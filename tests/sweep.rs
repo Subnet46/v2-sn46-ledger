@@ -244,6 +244,10 @@ async fn a_restarted_router_takes_back_its_earlier_leases_after_replay_though_it
     assert_eq!(db.value("SELECT leased AS v FROM ledger.wallets").await, 0);
     let again = db.ledger.reclaim_own(RouterInstance::new(1), back).await.unwrap();
     assert_eq!(again.reclaimed_leases, 0, "closed leases are not taken twice");
+    // A second restart: the earlier replay marker does not authorise it.
+    let twice = UnixMillis::new(NOW + 9_000);
+    db.ledger.router_heartbeat(RouterInstance::new(1), twice).await.unwrap();
+    assert!(db.ledger.reclaim_own(RouterInstance::new(1), twice).await.is_err());
     std::fs::remove_dir_all(&dir).unwrap();
     db.finish().await;
 }

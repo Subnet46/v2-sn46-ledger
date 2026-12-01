@@ -304,14 +304,16 @@ async fn reclaim_router(
 ) -> Result<Swept, LedgerError> {
     let instance = i32::from(router.get());
     debug_assert!(millis(now).is_ok());
-    let replayed: Option<i64> = routers::table
+    // Replayed in this restart: the marker is no older than the boot heartbeat (as the sweeper
+    // judges it), so a marker from an earlier boot does not count.
+    let (beat, replayed): (i64, Option<i64>) = routers::table
         .find(instance)
-        .select(routers::spool_replayed_ms)
+        .select((routers::last_heartbeat_ms, routers::spool_replayed_ms))
         .for_update()
         .first(conn)
         .await?;
-    if replayed.is_none() {
-        return Err(LedgerError::NotYours("the spool is not replayed"));
+    if !replayed.is_some_and(|r| r >= beat) {
+        return Err(LedgerError::NotYours("the spool is not replayed since the last heartbeat"));
     }
     let open: Vec<OpenLease> = leases::table
         .filter(leases::closed.eq(false).and(leases::router.eq(instance)))

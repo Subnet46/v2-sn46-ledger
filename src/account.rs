@@ -9,7 +9,7 @@ use sn46_types::ids::{CustomerId, KeyId, UnixMillis};
 use sn46_types::money::Funding;
 
 use crate::lease::{WALLET_COLUMNS, WalletRow, customer_db, day_of, lock_wallet, millis, pot_db};
-use crate::schema::ledger::{customers, deposits, keys, settlements, wallets};
+use crate::schema::ledger::{customers, deposits, keys, refunds, settlements, wallets};
 use crate::{Ledger, LedgerError};
 
 /// Issued keys start with this, so a leaked one is recognisable.
@@ -356,6 +356,20 @@ impl Ledger {
             }
             entry.charged = entry.charged.saturating_add(charged);
             entry.collected = entry.collected.saturating_add(collected);
+        }
+        drop(rows);
+        // Refunds of unended answers (ADR 0025 addendum) net out on their settlement's day.
+        let back: Vec<(i64, i64)> = refunds::table
+            .filter(refunds::customer.eq(customer_db(customer)?))
+            .filter(refunds::settled_ms.ge(start).and(refunds::settled_ms.lt(end)))
+            .select((refunds::settled_ms, refunds::amount))
+            .load(&mut conn)
+            .await?;
+        for (at, amount) in back {
+            if let Some(entry) = by_day.get_mut(&(at / DAY_MILLIS)) {
+                entry.charged = entry.charged.saturating_sub(amount);
+                entry.collected = entry.collected.saturating_sub(amount);
+            }
         }
         Ok(by_day.into_values().collect())
     }

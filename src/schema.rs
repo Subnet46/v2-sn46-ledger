@@ -118,7 +118,21 @@ pub mod ledger {
             loaded_ms -> BigInt,
         }
     }
+    diesel::table! {
+        ledger.refunds (request, attempt) {
+            request -> Bytea,
+            attempt -> SmallInt,
+            router -> Integer,
+            customer -> BigInt,
+            pot -> SmallInt,
+            amount -> BigInt,
+            charged_day -> Integer,
+            settled_ms -> BigInt,
+            at_ms -> BigInt,
+        }
+    }
     diesel::allow_tables_to_appear_in_same_query!(
+        refunds,
         customers,
         keys,
         wallets,

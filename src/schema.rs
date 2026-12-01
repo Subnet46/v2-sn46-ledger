@@ -155,7 +155,7 @@ pub mod validator {
         }
     }
     diesel::table! {
-        validator.epoch_payouts (epoch, uid) {
+        validator.epoch_payouts (epoch, hotkey) {
             epoch -> BigInt,
             uid -> Integer,
             hotkey -> Bytea,

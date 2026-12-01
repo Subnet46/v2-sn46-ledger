@@ -106,3 +106,22 @@ async fn control_reads_the_settlements_timings_and_payee_hotkey_only() {
     assert!(db.as_role("sn46_control", "SELECT * FROM ledger.settlements").await.is_err());
     db.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_validator_reads_rate_cards_and_one_uid_may_carry_two_hotkeys_payout_lines() {
+    let Some(db) = TestDb::new("the_validator_reads_rate_cards").await else { return };
+    // The signer's close prices lines against the rate cards (signer Codex pass 1).
+    db.as_role("sn46_validator", "SELECT version FROM ledger.rate_cards").await.unwrap();
+    // A deregistered miner keeping a balance and the new holder of its UID: both lines land.
+    for key in ["07", "08"] {
+        db.as_role(
+            "sn46_validator",
+            &format!(
+                "INSERT INTO validator.epoch_payouts VALUES (1, 5, decode(repeat('{key}', 32), 'hex'), 1, 0, 1, 0, decode(repeat('00', 32), 'hex'))"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    db.finish().await;
+}

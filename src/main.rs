@@ -1,16 +1,18 @@
 //! `sn46-ledger`: the ledger's binary (PRD P2). Every subcommand reads `SN46_LEDGER_URL`.
 //!
-//!   migrate                  create the roles and run the embedded migrations
-//!   sweep                    one sweeper pass (a systemd timer runs it every minute)
-//!   replay <dir> <router>    replay a dead router's spool, then mark it replayed
-//!   reconcile                recompute every wallet and miner balance; exit 1 on any difference
-//!   api                      serve /account/v1 on SN46_LEDGER_API_ADDR (default 127.0.0.1:8146),
-//!                            with the bearer token in the file SN46_LEDGER_API_TOKEN_FILE
-//!   import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>
-//!                            once: RouterPlus (invoiced, label 1), the internal test customer
-//!                            (label 2) and the canary customer (label 3), keys hashed; the
-//! canary's                            new key is written to <canary key out> (mode 600), never
-//! printed
+//! ```text
+//! migrate                  create the roles and run the embedded migrations
+//! sweep                    one sweeper pass (a systemd timer runs it every minute)
+//! replay <dir> <router>    replay a dead router's spool, then mark it replayed
+//! reconcile                recompute every wallet and miner balance; exit 1 on any difference
+//! api                      serve /account/v1 on SN46_LEDGER_API_ADDR (default 127.0.0.1:8146),
+//!                          with the bearer token in the file SN46_LEDGER_API_TOKEN_FILE
+//! import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>
+//!                          once: RouterPlus (invoiced, label 1), the internal test customer
+//!                          (label 2) and the canary customer (label 3), keys hashed; the
+//!                          canary's new key is written to <canary key out> (mode 600),
+//!                          never printed
+//! ```
 #![forbid(unsafe_code)]
 
 use std::io::Write;

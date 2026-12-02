@@ -12,6 +12,8 @@ pub mod api;
 pub mod db;
 pub mod error;
 pub mod lease;
+pub mod miners;
+pub mod reads;
 pub mod reconcile;
 pub mod refund;
 pub mod schema;

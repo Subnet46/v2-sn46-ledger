@@ -69,6 +69,24 @@ async fn the_router_role_cannot_touch_customers_keys_or_deposits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_api_role_reads_payout_lines_and_nothing_else_of_the_validator() {
+    // The public miners page sums credited payouts by the epoch's close time.
+    let Some(db) = TestDb::new("api_role_reads").await else { return };
+    for table in ["validator.epoch_payouts", "validator.epoch_watermarks", "ledger.refunds"] {
+        db.as_role("sn46_api", &format!("SELECT 1 FROM {table}")).await.unwrap();
+    }
+    for statement in [
+        "SELECT 1 FROM validator.summaries",
+        "SELECT 1 FROM validator.audit_verdicts",
+        "INSERT INTO validator.epoch_watermarks VALUES (1, 0, 0)",
+        "SELECT 1 FROM ledger.leases",
+    ] {
+        assert!(db.as_role("sn46_api", statement).await.is_err(), "{statement}");
+    }
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wallet_cannot_lease_more_than_its_cash() {
     let Some(db) = TestDb::new("wallet_check").await else { return };
     db.sql("INSERT INTO ledger.customers VALUES (1, 1, 'prepaid', 0)").await.unwrap();

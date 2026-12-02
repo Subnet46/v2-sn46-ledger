@@ -12,7 +12,10 @@ wallets, so concurrent routers never deadlock on one customer.
 - `sweep`: replay a dead router's spool, then reclaim its leases (`Replay`, `Swept`).
 - `reconcile`: recompute every wallet and miner balance from the journal; a difference is an alert.
 - `refund`: refunds of charges whose stream was cut before its access line.
-- `account`, `api`: customers, hashed keys, deposits, usage, and the `/account/v1` HTTP API.
+- `account`, `reads`, `api`: customers, hashed keys, deposits, usage per day and per request, the
+  credit history, and the `/account/v1` HTTP API.
+- `miners`: the public per-miner totals (`GET /public/v1/miners`, no token), read forward from the
+  journal and the payout lines.
 - `migrations/`: the schema, embedded and run by `sn46-ledger migrate`.
 
 ## Binary

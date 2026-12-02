@@ -14,6 +14,8 @@ wallets, so concurrent routers never deadlock on one customer.
 - `refund`: refunds of charges whose stream was cut before its access line.
 - `account`, `reads`, `api`: customers, hashed keys, deposits, usage per day and per request, the
   credit history, and the `/account/v1` HTTP API.
+- `miners`: the public per-miner totals (`GET /public/v1/miners`, no token), read forward from the
+  journal and the payout lines.
 - `migrations/`: the schema, embedded and run by `sn46-ledger migrate`.
 
 ## Binary

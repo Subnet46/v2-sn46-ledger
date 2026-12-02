@@ -1,4 +1,4 @@
-//! The account API's lists (keys, requests, credit history), over
+//! The account API's lists (keys, requests, credit history) and the public miners page, over
 //! HTTP against a migrated database.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::disallowed_macros, clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -9,7 +9,8 @@ mod common;
 use common::{Rec, TestDb};
 use serde_json::Value;
 use sn46_ledger::account::{Billing, Deposit, DepositKind, NewCustomer, key_hash};
-use sn46_types::ids::{CustomerId, UnixMillis};
+use sn46_ledger::miners::{GAP_WAIT_MILLIS, MinerBook};
+use sn46_types::ids::{CustomerId, Hotkey, UnixMillis};
 use sn46_types::record::{HedgeRole, Seq, SettlementRecord};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -251,5 +252,113 @@ async fn credit_history_pages_newest_first() {
     assert_eq!(http(addr, "GET", &base, "wrong").await.0, 401);
     assert_eq!(http(addr, "GET", "/account/v1/customers/999/credit/history", TOKEN).await.0, 404);
     server.abort();
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_miners_page_needs_no_token_and_shows_only_miner_totals() {
+    let Some(db) = TestDb::new("reads_miners").await else { return };
+    let (addr, server) = serve(&db).await;
+    let c = prepaid(&db, USD).await;
+    let now = sn46_types::ids::UnixMillis::new(
+        u64::try_from(
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+        )
+        .unwrap(),
+    );
+    let at = now.get();
+    let batch = [
+        (Seq::new(1), rec(1, c, at - 1000, Some(5))),
+        (Seq::new(2), rec(2, c, at - 2000, Some(5))),
+        // Two days ago: all time only.
+        (Seq::new(3), rec(3, c, at - 2 * 86_400_000, Some(5))),
+        // The house is no miner.
+        (Seq::new(4), rec(4, c, at - 1000, None)),
+    ];
+    db.ledger.settle_batch(&batch, now).await.unwrap();
+    let hotkey = "\\x".to_string() + &"07".repeat(32);
+    db.sql(&format!(
+        "INSERT INTO validator.epoch_watermarks VALUES (1, 4, {})",
+        at - 3 * 86_400_000
+    ))
+    .await
+    .unwrap();
+    db.sql(&format!("INSERT INTO validator.epoch_watermarks VALUES (2, 4, {})", at - 60_000))
+        .await
+        .unwrap();
+    for (epoch, credited) in [(1, 40), (2, 50)] {
+        db.sql(&format!(
+            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, 5, '{hotkey}', 0, {credited}, 0, 0, '{}')",
+            "\\x".to_string() + &"00".repeat(32)
+        ))
+        .await
+        .unwrap();
+    }
+    let (status, body) = http(addr, "GET", "/public/v1/miners", "").await;
+    assert_eq!(status, 200, "{body}");
+    let miners = body["miners"].as_array().unwrap();
+    assert_eq!(miners.len(), 1, "{body}");
+    let m = &miners[0];
+    assert_eq!(m["hotkey"], Hotkey::from_public_key([7; 32]).to_string());
+    assert_eq!(m["uid"], 5);
+    assert_eq!(m["last_24h"]["requests"], 2);
+    assert_eq!(m["last_24h"]["prompt_tokens"], 200);
+    assert_eq!(m["last_24h"]["completion_tokens"], 20);
+    assert_eq!(m["last_24h"]["owed_units"], "180");
+    assert_eq!(m["last_24h"]["credited_units"], "50");
+    assert_eq!(m["all_time"]["requests"], 3);
+    assert_eq!(m["all_time"]["owed_units"], "270");
+    assert_eq!(m["all_time"]["credited_units"], "90");
+    assert_eq!(body["caught_up"], true);
+    let text = body.to_string();
+    assert!(!text.contains("customer") && !text.contains("charged"), "{text}");
+    // A wrong method; a token is not needed but does no harm.
+    assert_eq!(http(addr, "POST", "/public/v1/miners", "").await.0, 405);
+    assert_eq!(http(addr, "GET", "/public/v1/miners", TOKEN).await.0, 200);
+    // Nothing else is public.
+    assert_eq!(http(addr, "GET", "/public/v1/other", "").await.0, 401);
+    assert_eq!(http(addr, "GET", &format!("/account/v1/customers/{}", c.get()), "").await.0, 401);
+    server.abort();
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_miner_book_counts_a_late_commit_once_and_gives_a_gap_up_after_the_wait() {
+    let Some(db) = TestDb::new("reads_miner_gaps").await else { return };
+    let c = prepaid(&db, USD).await;
+    let t: i64 = 1_800_000_000_000;
+    let at = u64::try_from(t).unwrap();
+    let settle = |seq: u64, request: u128| (Seq::new(seq), rec(request, c, at, Some(5)));
+    db.ledger.settle_batch(&[settle(1, 1)], UnixMillis::new(at)).await.unwrap();
+    // Sequence numbers 2..=9 are taken and not yet committed: the next row is 10.
+    db.sql("SELECT setval('ledger.settlements_ledger_seq_seq', 9)").await.unwrap();
+    db.ledger.settle_batch(&[settle(2, 2)], UnixMillis::new(at)).await.unwrap();
+    let mut book = MinerBook::new();
+    let requests = |book: &MinerBook| book.json(t)["miners"][0]["all_time"]["requests"].as_u64();
+    book.refresh(&db.ledger, t).await.unwrap();
+    assert_eq!(requests(&book), Some(2));
+    // Number 5 commits late, inside the wait: counted once.
+    db.sql("SELECT setval('ledger.settlements_ledger_seq_seq', 4)").await.unwrap();
+    db.ledger.settle_batch(&[settle(3, 3)], UnixMillis::new(at)).await.unwrap();
+    book.refresh(&db.ledger, t + 1_000).await.unwrap();
+    book.refresh(&db.ledger, t + 2_000).await.unwrap();
+    assert_eq!(requests(&book), Some(3));
+    // After the wait the gaps are given up, one wait each; a number committed after that is not
+    // counted (no settle transaction runs that long).
+    let mut clock = t + 2_000;
+    for _ in 0..10 {
+        clock += GAP_WAIT_MILLIS;
+        book.refresh(&db.ledger, clock).await.unwrap();
+    }
+    db.sql("SELECT setval('ledger.settlements_ledger_seq_seq', 2)").await.unwrap();
+    db.ledger.settle_batch(&[settle(4, 4)], UnixMillis::new(at)).await.unwrap();
+    db.sql("SELECT setval('ledger.settlements_ledger_seq_seq', 20)").await.unwrap();
+    db.ledger.settle_batch(&[settle(5, 5)], UnixMillis::new(at)).await.unwrap();
+    book.refresh(&db.ledger, clock + 1).await.unwrap();
+    assert_eq!(
+        requests(&book),
+        Some(4),
+        "the row after the given-up gap is not counted twice or late"
+    );
     db.finish().await;
 }

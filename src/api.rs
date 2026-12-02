@@ -1,7 +1,7 @@
 //! The account API (`/account/v1`, PRD P2): v1's paths and field names for what sn46-web needs —
 //! customers, keys, deposits once per reference, balances, usage per day and per request, and the
 //! credit history. Behind its own bearer token, compared in constant time; on loopback or behind
-//! HAProxy.
+//! HAProxy. One public read without the token: `/public/v1/miners`, per-miner aggregates.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use sn46_types::ids::{CustomerId, KeyId, UnixMillis};
 use tokio::net::TcpListener;
 
 use crate::account::{Billing, Deposit, DepositKind, Deposited, NewCustomer, PotView};
+use crate::miners::MinerBook;
 use crate::reads::{CreditView, KeyView, RequestCursor, RequestView};
 use crate::{Ledger, LedgerError};
 
@@ -26,6 +27,8 @@ pub const CONNECTIONS_MAX: usize = 256;
 pub const REQUESTS_PAGE_DEFAULT: u32 = 50;
 /// Credit entries in a page when the caller names no limit.
 pub const CREDITS_PAGE_DEFAULT: u32 = 50;
+/// How long the public miners page is served from memory before the book is read forward.
+pub const MINERS_FRESH_MILLIS: i64 = 30_000;
 /// Longest query string read.
 const QUERY_BYTES_MAX: usize = 512;
 
@@ -44,6 +47,8 @@ struct Api {
     ledger: Ledger,
     token: Vec<u8>,
     body_timeout: std::time::Duration,
+    /// The miners book and its last rendering (time, body); one refresh at a time.
+    miners: tokio::sync::Mutex<(MinerBook, Option<(i64, Bytes)>)>,
 }
 
 fn now() -> UnixMillis {
@@ -111,8 +116,12 @@ pub async fn serve_with(
     limits: Limits,
 ) -> std::io::Result<()> {
     debug_assert!(token.len() >= 32, "an API token of at least 32 characters");
-    let api =
-        Arc::new(Api { ledger, token: token.into_bytes(), body_timeout: limits.body_timeout });
+    let api = Arc::new(Api {
+        ledger,
+        token: token.into_bytes(),
+        body_timeout: limits.body_timeout,
+        miners: tokio::sync::Mutex::new((MinerBook::new(), None)),
+    });
     let gate = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_MAX));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -147,6 +156,13 @@ impl Api {
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Reply {
+        if req.uri().path() == "/public/v1/miners" {
+            return if req.method() == Method::GET {
+                self.miners().await
+            } else {
+                detail(StatusCode::METHOD_NOT_ALLOWED, "method")
+            };
+        }
         if !self.authorised(&req) {
             return detail(StatusCode::UNAUTHORIZED, "unauthorized");
         }
@@ -474,5 +490,41 @@ impl Api {
             }
             Err(e) => failure(&e),
         }
+    }
+
+    /// The public miners page: from memory while fresh, else the book read forward first. When
+    /// the read fails, the last page is served if there is one.
+    async fn miners(&self) -> Reply {
+        let now_ms = i64::try_from(now().get()).unwrap_or(i64::MAX);
+        let mut guard = self.miners.lock().await;
+        let (book, rendered) = &mut *guard;
+        let fresh = rendered
+            .as_ref()
+            .filter(|(at, _)| now_ms.saturating_sub(*at) < MINERS_FRESH_MILLIS)
+            .map(|(_, body)| body.clone());
+        let body = match fresh {
+            Some(body) => body,
+            None => match book.refresh(&self.ledger, now_ms).await {
+                Ok(()) => {
+                    let body = Bytes::from(book.json(now_ms).to_string());
+                    *rendered = Some((now_ms, body.clone()));
+                    body
+                }
+                Err(e) => match rendered.as_ref() {
+                    Some((_, body)) => body.clone(),
+                    None => return failure(&e),
+                },
+            },
+        };
+        let mut out = Response::new(Full::new(body));
+        out.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
+        out.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            hyper::header::HeaderValue::from_static("public, max-age=30"),
+        );
+        out
     }
 }

@@ -144,3 +144,69 @@ async fn reconcile_is_clean_after_traffic_and_finds_every_tampered_number() {
     assert_eq!(db.ledger.reconcile().await.unwrap().miners_overpaid, vec![[7u8; 32]]);
     db.finish().await;
 }
+
+/// Cost-plus (ADR 0003 addendum): a miner is owed its provider's cost plus a speed bonus, which
+/// may exceed what the customer was priced. Such settlements are stored as written and reconcile
+/// clean, and the miner's earnings are their sum.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_is_clean_when_miners_are_owed_cost_plus_bonus() {
+    use sn46_types::ids::{Model, Provider, RateVersion};
+    use sn46_types::routing::SpeedStep;
+    use sn46_types::units::{PerToken, Rate, RateCard, TokenCounts, Tokens};
+    let Some(db) = TestDb::new("reconcile_cost_plus").await else { return };
+    let at = UnixMillis::new(NOW);
+    let new =
+        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let (c, _) = db.ledger.create_customer(new).await.unwrap();
+    let deposit = Deposit {
+        customer: c,
+        kind: DepositKind::Topup,
+        amount: i64::try_from(USD).unwrap(),
+        reference: "t-cp".into(),
+        at,
+    };
+    db.ledger.deposit(deposit).await.unwrap();
+    // A dear provider: cost at the customer price, so any bonus owes more than was priced.
+    let price = Rate::new(PerToken { prompt: 3_000, cached: 54, completion: 12_000 }).unwrap();
+    let cost = Rate::new(PerToken { prompt: 3_000, cached: 60, completion: 12_000 }).unwrap();
+    let card = RateCard::cost_plus(
+        RateVersion::new(2),
+        Model::DeepSeekV41Flash,
+        price,
+        &[(Provider::DeepInfra, cost)],
+    )
+    .unwrap();
+    // The tokens every `Rec` carries.
+    let tokens =
+        Tokens::new(TokenCounts { prompt: 100, cached: 0, completion: 10, reasoning: 0 }).unwrap();
+    let priced = price.priced(tokens).units().get();
+    let mut want = 0;
+    let mut batch = Vec::new();
+    for (n, speed) in
+        [None, Some(SpeedStep::One), Some(SpeedStep::OneAndAHalf)].into_iter().enumerate()
+    {
+        let owed = card.owed(Provider::DeepInfra, speed, tokens).units().get();
+        let cost = cost.priced(tokens).units().get();
+        assert_eq!(owed, cost * [11_000, 11_500, 12_000][n] / 10_000);
+        assert!(owed > priced, "owed may exceed the price");
+        want += owed;
+        let rec = Rec {
+            request: 300 + n as u128,
+            customer: c.get(),
+            held: priced,
+            priced,
+            owed,
+            speed,
+            ..Rec::default()
+        };
+        batch.push((Seq::new(n as u64 + 1), rec.build()));
+    }
+    db.ledger.settle_batch(&batch, at).await.unwrap();
+    let found = db.ledger.reconcile().await.unwrap();
+    assert!(found.clean(), "{:?} {:?}", found.mismatches, found.miners_overpaid);
+    assert_eq!(
+        db.value("SELECT SUM(owed)::BIGINT AS v FROM ledger.settlements").await,
+        want as i64
+    );
+    db.finish().await;
+}

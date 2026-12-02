@@ -93,6 +93,7 @@ fn settlement(instance: u16, n: u64, customer: CustomerId, token: u64) -> Settle
         model: Model::DeepSeekV41Flash,
         rate_version: RateVersion::new(1),
         ttft_ms: 300,
+        speed: None,
         tokens_per_sec: 80,
         hedge: HedgeRole::None,
         recovered: false,

@@ -126,6 +126,8 @@ pub struct Rec {
     pub parts: [(u64, u64); 2],
     pub uid: Option<u16>,
     pub hedge: HedgeRole,
+    /// The speed step the bonus was priced at (cost-plus).
+    pub speed: Option<sn46_types::routing::SpeedStep>,
 }
 
 impl Default for Rec {
@@ -142,6 +144,7 @@ impl Default for Rec {
             parts: [(0, 0), (0, 0)],
             uid: Some(5),
             hedge: HedgeRole::None,
+            speed: None,
         }
     }
 }
@@ -195,6 +198,7 @@ impl Rec {
             ttft_ms: 300,
             tokens_per_sec: 80,
             hedge: self.hedge,
+            speed: self.speed,
             recovered: false,
             at: UnixMillis::new(1_800_000_000_000),
         })

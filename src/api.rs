@@ -1,6 +1,7 @@
 //! The account API (`/account/v1`, PRD P2): v1's paths and field names for what sn46-web needs —
-//! customers, keys, deposits once per reference, balances and usage per day. Behind its own
-//! bearer token, compared in constant time; on loopback or behind HAProxy.
+//! customers, keys, deposits once per reference, balances, usage per day and per request, and the
+//! credit history. Behind its own bearer token, compared in constant time; on loopback or behind
+//! HAProxy.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -14,12 +15,19 @@ use sn46_types::ids::{CustomerId, KeyId, UnixMillis};
 use tokio::net::TcpListener;
 
 use crate::account::{Billing, Deposit, DepositKind, Deposited, NewCustomer, PotView};
+use crate::reads::{CreditView, KeyView, RequestCursor, RequestView};
 use crate::{Ledger, LedgerError};
 
 /// Largest request body.
 pub const BODY_BYTES_MAX: usize = 64 * 1024;
 /// Most connections served at once.
 pub const CONNECTIONS_MAX: usize = 256;
+/// Requests in a page when the caller names no limit.
+pub const REQUESTS_PAGE_DEFAULT: u32 = 50;
+/// Credit entries in a page when the caller names no limit.
+pub const CREDITS_PAGE_DEFAULT: u32 = 50;
+/// Longest query string read.
+const QUERY_BYTES_MAX: usize = 512;
 
 type Reply = Response<Full<Bytes>>;
 
@@ -145,6 +153,9 @@ impl Api {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
+        if query.len() > QUERY_BYTES_MAX {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "query too long");
+        }
         let Some(rest) = path.strip_prefix("/account/v1/customers") else {
             return detail(StatusCode::NOT_FOUND, "no such route");
         };
@@ -175,6 +186,9 @@ impl Api {
         let Call { method, customer, rest, body, query } = call;
         match (method, rest) {
             (&Method::GET, [] | ["credit"]) => self.pots(customer).await,
+            (&Method::GET, ["keys"]) => self.keys(customer).await,
+            (&Method::GET, ["requests"]) => self.requests(customer, query).await,
+            (&Method::GET, ["credit", "history"]) => self.credits(customer, query).await,
             (&Method::POST, ["keys"]) => match self.ledger.issue_key(customer, now()).await {
                 Ok((key_id, key)) => reply(
                     StatusCode::CREATED,
@@ -291,12 +305,7 @@ impl Api {
     }
 
     async fn usage(&self, customer: CustomerId, query: &str) -> Reply {
-        let get = |name: &str| {
-            query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
-                .and_then(|v| v.parse::<i64>().ok())
-        };
+        let get = |name: &str| param(query, name).and_then(|v| v.parse::<i64>().ok());
         let (Some(from), Some(days)) = (get("from_day"), get("days")) else {
             return detail(StatusCode::UNPROCESSABLE_ENTITY, "from_day and days are required");
         };
@@ -325,4 +334,145 @@ fn pot_json(p: &PotView) -> Value {
         "free_units": p.free.to_string(),
         "ceiling_per_day_units": p.ceiling_per_day.map(|c| c.to_string()),
     })
+}
+
+/// The value of `name` in a query string, as sent (the values read here are plain numbers).
+fn param<'q>(query: &'q str, name: &str) -> Option<&'q str> {
+    query.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// A number parameter: `fallback` when absent, `None` when present but not a number.
+fn number<T: std::str::FromStr>(query: &str, name: &str, fallback: T) -> Option<T> {
+    match param(query, name) {
+        None => Some(fallback),
+        Some(v) => v.parse().ok(),
+    }
+}
+
+/// `<at_ms>.<ledger_seq>`, the `next` of the page before.
+fn cursor_of(text: &str) -> Option<RequestCursor> {
+    let (at_ms, ledger_seq) = text.split_once('.')?;
+    Some(RequestCursor { at_ms: at_ms.parse().ok()?, ledger_seq: ledger_seq.parse().ok()? })
+}
+
+fn key_json(k: &KeyView) -> Value {
+    json!({
+        "key_id": k.key.get().to_string(),
+        "created_at_ms": k.created_ms,
+        "revoked_at_ms": k.revoked_ms,
+        "fingerprint": k.fingerprint,
+    })
+}
+
+fn request_json(r: &RequestView) -> Value {
+    json!({
+        "request_id": r.request.to_string(),
+        "attempt": r.attempt,
+        "at_ms": r.cursor.at_ms,
+        "key_id": r.key.get().to_string(),
+        "provider": r.provider.map(sn46_types::ids::Provider::as_str),
+        "prompt_tokens": r.tokens.prompt(),
+        "cached_tokens": r.tokens.cached(),
+        "completion_tokens": r.tokens.completion(),
+        "status": r.status,
+        "charged_units": r.charged.to_string(),
+        "refunded_units": r.refunded.to_string(),
+    })
+}
+
+fn credit_json(c: &CreditView) -> Value {
+    json!({
+        "id": c.id.to_string(),
+        "kind": c.kind,
+        "pot": sn46_types::money::Funding::from_code(u8::try_from(c.pot).unwrap_or(0))
+            .map(|f| format!("{f:?}").to_lowercase()),
+        "amount_units": c.amount.to_string(),
+        "reference": c.reference,
+        "at_ms": c.at_ms,
+    })
+}
+
+impl Api {
+    /// A 404 for an unknown customer, so a list of one is never mistaken for an empty one.
+    async fn known(&self, customer: CustomerId) -> Option<Reply> {
+        match self.ledger.customer_exists(customer).await {
+            Ok(true) => None,
+            Ok(false) => Some(detail(StatusCode::NOT_FOUND, "no such customer")),
+            Err(e) => Some(failure(&e)),
+        }
+    }
+
+    async fn keys(&self, customer: CustomerId) -> Reply {
+        if let Some(missing) = self.known(customer).await {
+            return missing;
+        }
+        match self.ledger.keys(customer).await {
+            Ok(keys) => reply(
+                StatusCode::OK,
+                &json!({ "keys": keys.iter().map(key_json).collect::<Vec<_>>() }),
+            ),
+            Err(e) => failure(&e),
+        }
+    }
+
+    async fn requests(&self, customer: CustomerId, query: &str) -> Reply {
+        let (Some(from_ms), Some(limit)) =
+            (number(query, "from_ms", 0_i64), number(query, "limit", REQUESTS_PAGE_DEFAULT))
+        else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid from_ms or limit");
+        };
+        let before = match param(query, "before").map(cursor_of) {
+            None => None,
+            Some(Some(cursor)) => Some(cursor),
+            Some(None) => return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid before"),
+        };
+        if let Some(missing) = self.known(customer).await {
+            return missing;
+        }
+        match self.ledger.requests(customer, from_ms, before, limit).await {
+            Ok(page) => {
+                let full = u32::try_from(page.len()).unwrap_or(u32::MAX) >= limit;
+                let next = page
+                    .last()
+                    .filter(|_| full)
+                    .map(|r| format!("{}.{}", r.cursor.at_ms, r.cursor.ledger_seq));
+                reply(
+                    StatusCode::OK,
+                    &json!({
+                        "requests": page.iter().map(request_json).collect::<Vec<_>>(),
+                        "next": next,
+                    }),
+                )
+            }
+            Err(e) => failure(&e),
+        }
+    }
+
+    async fn credits(&self, customer: CustomerId, query: &str) -> Reply {
+        let limit = number(query, "limit", CREDITS_PAGE_DEFAULT);
+        let before = match param(query, "before") {
+            None => Some(None),
+            Some(v) => v.parse::<i64>().ok().map(Some),
+        };
+        let (Some(limit), Some(before)) = (limit, before) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid limit or before");
+        };
+        if let Some(missing) = self.known(customer).await {
+            return missing;
+        }
+        match self.ledger.credits(customer, before, limit).await {
+            Ok(page) => {
+                let full = u32::try_from(page.len()).unwrap_or(u32::MAX) >= limit;
+                let next = page.last().filter(|_| full).map(|c| c.id.to_string());
+                reply(
+                    StatusCode::OK,
+                    &json!({
+                        "credits": page.iter().map(credit_json).collect::<Vec<_>>(),
+                        "next": next,
+                    }),
+                )
+            }
+            Err(e) => failure(&e),
+        }
+    }
 }

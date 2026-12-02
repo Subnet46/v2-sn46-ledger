@@ -1,4 +1,5 @@
-//! A fresh, migrated database per test on the throwaway Postgres of `scripts/test-pg.sh`.
+//! A fresh, migrated database per test on the throwaway Postgres that `scripts/test-pg.sh start`
+//! starts; the script lives in the router repo (`Subnet46/v2-sn46-router`), not in this one.
 //! Without `SN46_LEDGER_TEST_URL` (an admin URL) every database test prints SKIPPED and passes.
 #![allow(
     dead_code,

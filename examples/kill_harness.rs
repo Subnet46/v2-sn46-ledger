@@ -62,6 +62,7 @@ async fn retry<T, F: AsyncFnMut() -> Result<T, sn46_ledger::LedgerError>>(mut op
 fn settlement(instance: u16, n: u64, customer: CustomerId, token: u64) -> SettlementRecord {
     let charge = |u| Amount::new(Units::new(u));
     SettlementRecord::new(SettlementFields {
+        expected_cached: 0,
         request: RequestId::from_random((u128::from(instance) << 64) | u128::from(n)),
         caller: Caller { customer, key: KeyId::new(1) },
         held: charge(PRICE),

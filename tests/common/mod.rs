@@ -130,6 +130,7 @@ pub struct Rec {
     pub speed: Option<sn46_types::routing::SpeedStep>,
     /// The router's expected cached tokens (reference cards, ADR 0027).
     pub expected_cached: u64,
+    pub model: Model,
 }
 
 impl Default for Rec {
@@ -148,6 +149,7 @@ impl Default for Rec {
             hedge: HedgeRole::None,
             speed: None,
             expected_cached: 0,
+            model: Model::DeepSeekV41Flash,
         }
     }
 }
@@ -197,7 +199,7 @@ impl Rec {
             slot,
             group: 0,
             provider: Provider::DeepInfra,
-            model: Model::DeepSeekV41Flash,
+            model: self.model,
             rate_version: RateVersion::new(1),
             ttft_ms: 300,
             tokens_per_sec: 80,

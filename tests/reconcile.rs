@@ -8,7 +8,7 @@ mod common;
 use common::{Rec, TestDb};
 use sn46_ledger::account::{Billing, Deposit, DepositKind, NewCustomer};
 use sn46_ledger::{DirectAsk, LeaseAnswer, LeaseAsk, ReturnOf};
-use sn46_types::ids::{RequestId, RouterInstance, UnixMillis};
+use sn46_types::ids::{Model, RequestId, RouterInstance, UnixMillis};
 use sn46_types::money::Funding;
 use sn46_types::record::Seq;
 use sn46_types::units::{Charge, Units};
@@ -309,5 +309,56 @@ async fn control_reads_the_traffic_mix_and_no_record() {
         db.as_role("sn46_control", "SELECT * FROM ledger.traffic_mix(0::BIGINT)").await.is_ok()
     );
     assert!(db.as_role("sn46_control", "SELECT record FROM ledger.settlements").await.is_err());
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_model_has_its_own_traffic_mix() {
+    let Some(db) = TestDb::new("traffic_mix_of").await else { return };
+    let at = UnixMillis::new(NOW);
+    let new =
+        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let (c, _) = db.ledger.create_customer(new).await.unwrap();
+    let deposit = Deposit {
+        customer: c,
+        kind: DepositKind::Topup,
+        amount: i64::try_from(USD).unwrap(),
+        reference: "t-mix-model".into(),
+        at,
+    };
+    db.ledger.deposit(deposit).await.unwrap();
+    let rec = |request, model| {
+        Rec {
+            request,
+            customer: c.get(),
+            held: 1_000,
+            priced: 1_000,
+            owed: 500,
+            model,
+            ..Rec::default()
+        }
+        .build()
+    };
+    let batch = vec![
+        (Seq::new(1), rec(500, Model::DeepSeekV41Flash)),
+        (Seq::new(2), rec(501, Model::KimiK31Pro)),
+        (Seq::new(3), rec(502, Model::KimiK31Pro)),
+    ];
+    db.ledger.settle_batch(&batch, at).await.unwrap();
+    let requests = |model: Model| {
+        format!(
+            "SELECT coalesce(sum(requests), 0)::BIGINT AS v FROM ledger.traffic_mix_of({}::SMALLINT, 0::BIGINT)",
+            model.code()
+        )
+    };
+    assert_eq!(db.value(&requests(Model::DeepSeekV41Flash)).await, 1);
+    assert_eq!(db.value(&requests(Model::KimiK31Pro)).await, 2);
+    assert_eq!(db.value(&requests(Model::Qwen38_27b)).await, 0);
+    let column = "SELECT count(*)::BIGINT AS v FROM ledger.settlements WHERE model = 3";
+    assert_eq!(db.value(column).await, 2, "the model column is the record's code");
+    let all = "SELECT sum(requests)::BIGINT AS v FROM ledger.traffic_mix(0::BIGINT)";
+    assert_eq!(db.value(all).await, 3, "the old function still sums every model");
+    let query = "SELECT * FROM ledger.traffic_mix_of(3::SMALLINT, 0::BIGINT)";
+    assert!(db.as_role("sn46_control", query).await.is_ok());
     db.finish().await;
 }

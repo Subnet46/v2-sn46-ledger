@@ -1,0 +1,2 @@
+DROP FUNCTION ledger.traffic_mix(BIGINT);
+DROP FUNCTION ledger.le_uint(BYTEA, INTEGER, INTEGER);

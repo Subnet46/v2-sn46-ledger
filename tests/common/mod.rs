@@ -128,6 +128,9 @@ pub struct Rec {
     pub hedge: HedgeRole,
     /// The speed step the bonus was priced at (cost-plus).
     pub speed: Option<sn46_types::routing::SpeedStep>,
+    /// The router's expected cached tokens (reference cards, ADR 0027).
+    pub expected_cached: u64,
+    pub model: Model,
 }
 
 impl Default for Rec {
@@ -145,6 +148,8 @@ impl Default for Rec {
             uid: Some(5),
             hedge: HedgeRole::None,
             speed: None,
+            expected_cached: 0,
+            model: Model::DeepSeekV41Flash,
         }
     }
 }
@@ -168,6 +173,7 @@ impl Rec {
             Tokens::new(TokenCounts { prompt: 100, cached: 0, completion: 10, reasoning: 0 })
                 .unwrap();
         SettlementRecord::new(SettlementFields {
+            expected_cached: self.expected_cached,
             request: RequestId::from_random(self.request),
             caller: Caller { customer: CustomerId::new(self.customer), key: KeyId::new(1) },
             held: charge(self.held),
@@ -193,7 +199,7 @@ impl Rec {
             slot,
             group: 0,
             provider: Provider::DeepInfra,
-            model: Model::DeepSeekV41Flash,
+            model: self.model,
             rate_version: RateVersion::new(1),
             ttft_ms: 300,
             tokens_per_sec: 80,

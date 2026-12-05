@@ -10,7 +10,7 @@ use diesel_async::RunQueryDsl;
 use sn46_log::events::LedgerEvent;
 use sn46_types::ids::CustomerId;
 
-use crate::schema::ledger::{deposits, direct_holds, leases, settlements, wallets};
+use crate::schema::ledger::{deposits, direct_holds, leases, refunds, settlements, wallets};
 use crate::schema::validator::epoch_payouts;
 use crate::{Ledger, LedgerError};
 
@@ -73,10 +73,10 @@ type StoredWallet = (i64, i16, i64, i64, i64, Option<i64>, i64, i32);
 /// What settlements collected per wallet and ceiling day.
 type DaySums = BTreeMap<(i64, i16, i32), i64>;
 
-/// Per wallet and day, what was collected: an invoiced pot's usage on its ceiling's day must equal
-/// it (Codex pass 3, 7).
+/// Per wallet and day, what was collected less what was refunded: an invoiced pot's usage on its
+/// ceiling's day must equal it (Codex pass 3, 7; ADR 0025 addendum).
 async fn day_sums(conn: &mut diesel_async::AsyncPgConnection) -> Result<DaySums, LedgerError> {
-    settlements::table
+    let mut sums: DaySums = settlements::table
         .group_by((settlements::customer, settlements::pot, settlements::charged_day))
         .select((
             settlements::customer,
@@ -88,7 +88,22 @@ async fn day_sums(conn: &mut diesel_async::AsyncPgConnection) -> Result<DaySums,
         .await?
         .into_iter()
         .map(|(c, p, d, s)| Ok(((c, p, d), numeric(s)?)))
-        .collect()
+        .collect::<Result<_, LedgerError>>()?;
+    let refunded: Vec<(i64, i16, i32, Option<PgNumeric>)> = refunds::table
+        .group_by((refunds::customer, refunds::pot, refunds::charged_day))
+        .select((
+            refunds::customer,
+            refunds::pot,
+            refunds::charged_day,
+            diesel::dsl::sum(refunds::amount),
+        ))
+        .load(conn)
+        .await?;
+    for (c, p, d, s) in refunded {
+        let entry = sums.entry((c, p, d)).or_insert(0);
+        *entry = entry.saturating_sub(numeric(s)?);
+    }
+    Ok(sums)
 }
 
 async fn stored_wallets(
@@ -109,7 +124,8 @@ async fn stored_wallets(
         .await?)
 }
 
-/// Per wallet: deposited, collected by settlements, left on open leases, held directly.
+/// Per wallet: deposited, collected by settlements less refunded, left on open leases, held
+/// directly.
 async fn journal_sums(
     conn: &mut diesel_async::AsyncPgConnection,
 ) -> Result<[Sums; 4], LedgerError> {
@@ -121,11 +137,20 @@ async fn journal_sums(
         .select((deposits::customer, deposits::pot, diesel::dsl::sum(deposits::amount)))
         .load(conn)
         .await?)?;
-    let collected = sum(settlements::table
+    let mut collected = sum(settlements::table
         .group_by((settlements::customer, settlements::pot))
         .select((settlements::customer, settlements::pot, diesel::dsl::sum(settlements::collected)))
         .load(conn)
         .await?)?;
+    let refunded = sum(refunds::table
+        .group_by((refunds::customer, refunds::pot))
+        .select((refunds::customer, refunds::pot, diesel::dsl::sum(refunds::amount)))
+        .load(conn)
+        .await?)?;
+    for (key, back) in refunded {
+        let entry = collected.entry(key).or_insert(0);
+        *entry = entry.saturating_sub(back);
+    }
     let leased = sum(leases::table
         .group_by((leases::customer, leases::pot))
         .select((leases::customer, leases::pot, diesel::dsl::sum(leases::remaining)))

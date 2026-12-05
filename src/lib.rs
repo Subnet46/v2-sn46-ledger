@@ -12,7 +12,10 @@ pub mod api;
 pub mod db;
 pub mod error;
 pub mod lease;
+pub mod miners;
+pub mod reads;
 pub mod reconcile;
+pub mod refund;
 pub mod schema;
 pub mod settle;
 pub mod sweep;
@@ -20,6 +23,7 @@ pub mod sweep;
 pub use db::Ledger;
 pub use error::LedgerError;
 pub use lease::{LeaseAnswer, LeaseAsk, ReturnAnswer, ReturnOf};
+pub use refund::{RecentCharge, Refunded};
 pub use settle::{DirectAsk, DirectHold, Settled};
 pub use sweep::{Replay, Swept};
 

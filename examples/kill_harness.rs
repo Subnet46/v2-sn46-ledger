@@ -62,6 +62,7 @@ async fn retry<T, F: AsyncFnMut() -> Result<T, sn46_ledger::LedgerError>>(mut op
 fn settlement(instance: u16, n: u64, customer: CustomerId, token: u64) -> SettlementRecord {
     let charge = |u| Amount::new(Units::new(u));
     SettlementRecord::new(SettlementFields {
+        expected_cached: 0,
         request: RequestId::from_random((u128::from(instance) << 64) | u128::from(n)),
         caller: Caller { customer, key: KeyId::new(1) },
         held: charge(PRICE),
@@ -93,6 +94,7 @@ fn settlement(instance: u16, n: u64, customer: CustomerId, token: u64) -> Settle
         model: Model::DeepSeekV41Flash,
         rate_version: RateVersion::new(1),
         ttft_ms: 300,
+        speed: None,
         tokens_per_sec: 80,
         hedge: HedgeRole::None,
         recovered: false,

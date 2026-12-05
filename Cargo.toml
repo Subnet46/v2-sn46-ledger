@@ -13,10 +13,10 @@ name = "sn46-ledger"
 path = "src/main.rs"
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "581267a59f59928b8cd207a088658f7d86fcc0b4" }
-sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "581267a59f59928b8cd207a088658f7d86fcc0b4" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
 # Spool replay reads a dead router's segments with the wallet's own reader (Salvage mode).
-sn46-wallet = { git = "ssh://git@github.com/Subnet46/v2-sn46-wallet.git", rev = "b476f9f4bf8637362c24327d0f67e5c08873780d" }
+sn46-wallet = { git = "ssh://git@github.com/Subnet46/v2-sn46-wallet.git", rev = "4d22eccb99b89eef2d1b9c187e65ff026e8db02d" }
 # The ORM (ADR 0015): schema as Rust, typed queries, no hand-written SQL beyond migrations.
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "32-column-tables"] }
 # Async Postgres for diesel, pooled with deadpool (16 per process); runs the embedded migrations.

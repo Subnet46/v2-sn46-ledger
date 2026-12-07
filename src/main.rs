@@ -7,6 +7,8 @@
 //! reconcile                recompute every wallet and miner balance; exit 1 on any difference
 //! api                      serve /account/v1 on SN46_LEDGER_API_ADDR (default 127.0.0.1:8146),
 //!                          with the bearer token in the file SN46_LEDGER_API_TOKEN_FILE
+//!                          and, when SN46_LEDGER_GAMMA_TOKEN_FILE is set, the gamma
+//!                          crediter's route for SN46_GAMMA_NETUID and SN46_GAMMA_SERVICE
 //! import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>
 //!                          once: RouterPlus (invoiced, label 1), the internal test customer
 //!                          (label 2) and the canary customer (label 3), keys hashed; the
@@ -129,10 +131,38 @@ async fn api(url: &str) -> Result<(), LedgerError> {
         .await
         .map_err(|_| LedgerError::Range("SN46_LEDGER_API_ADDR"))?;
     say(&format!("account api on {addr}"));
+    let gamma = gamma_access()?;
+    if gamma.as_ref().is_some_and(|g| g.token == token) {
+        return Err(LedgerError::Range("SN46_LEDGER_GAMMA_TOKEN_FILE (not the API token)"));
+    }
     let ledger = Ledger::connect(url, sn46_ledger::db::POOL_MAX)?;
-    sn46_ledger::api::serve(ledger, listener, token)
+    sn46_ledger::api::serve_all(ledger, listener, token, sn46_ledger::api::Limits::DEFAULT, gamma)
         .await
         .map_err(|_| LedgerError::Pool("listener".into()))
+}
+
+/// The gamma crediter's access (ADR 0030), when `SN46_LEDGER_GAMMA_TOKEN_FILE` is set: its token,
+/// and the netuid and service hotkey it may credit (`SN46_GAMMA_NETUID`, `SN46_GAMMA_SERVICE`).
+fn gamma_access() -> Result<Option<sn46_ledger::api::GammaAccess>, LedgerError> {
+    let Ok(path) = std::env::var("SN46_LEDGER_GAMMA_TOKEN_FILE") else { return Ok(None) };
+    let token = std::fs::read_to_string(path)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.len() >= 32)
+        .ok_or(LedgerError::Range("SN46_LEDGER_GAMMA_TOKEN_FILE (a token of 32+ characters)"))?;
+    let netuid = std::env::var("SN46_GAMMA_NETUID")
+        .ok()
+        .and_then(|n| n.parse::<u16>().ok())
+        .ok_or(LedgerError::Range("SN46_GAMMA_NETUID"))?;
+    let service = std::env::var("SN46_GAMMA_SERVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(LedgerError::Range("SN46_GAMMA_SERVICE (an ss58 hotkey)"))?;
+    Ok(Some(sn46_ledger::api::GammaAccess {
+        token,
+        netuid: sn46_types::ids::Netuid::new(netuid),
+        service,
+    }))
 }
 
 /// The one-off relay import: key secrets read from files, the canary's written to one.

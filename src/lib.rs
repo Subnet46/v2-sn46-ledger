@@ -11,6 +11,7 @@ pub mod account;
 pub mod api;
 pub mod db;
 pub mod error;
+pub mod gamma;
 pub mod lease;
 pub mod miners;
 pub mod reads;

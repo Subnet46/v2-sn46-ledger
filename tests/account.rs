@@ -8,7 +8,7 @@ mod common;
 use common::{Rec, TestDb};
 use sn46_ledger::LedgerError;
 use sn46_ledger::account::{
-    Billing, Deposit, DepositKind, Deposited, NewCustomer, RelayKeys, key_hash,
+    Billing, Deposit, DepositKind, Deposited, Label, NewCustomer, RelayKeys, key_hash,
 };
 use sn46_types::ids::{CustomerId, UnixMillis};
 use sn46_types::record::Seq;
@@ -18,7 +18,7 @@ const USD: i64 = 10_000_000_000;
 const NOW: u64 = 1_800_000_000_000;
 
 fn new(billing: Billing) -> NewCustomer {
-    NewCustomer { billing, label: None, ceiling_per_day: None, now: UnixMillis::new(NOW) }
+    NewCustomer { billing, label: Label::Next, ceiling_per_day: None, now: UnixMillis::new(NOW) }
 }
 
 fn deposit(customer: CustomerId, kind: DepositKind, amount: i64, reference: &str) -> Deposit {
@@ -29,7 +29,7 @@ fn deposit(customer: CustomerId, kind: DepositKind, amount: i64, reference: &str
 async fn a_deposit_counts_once_per_reference_and_a_reversal_cannot_take_leased_money() {
     let Some(db) = TestDb::new("account_deposit").await else { return };
     let (c, label) = db.ledger.create_customer(new(Billing::Prepaid)).await.unwrap();
-    assert_eq!(label, 1);
+    assert_eq!(label, Some(1));
     assert_eq!(
         db.ledger.deposit(deposit(c, DepositKind::Topup, 5 * USD, "stripe-1")).await.unwrap(),
         Deposited::Recorded
@@ -73,12 +73,12 @@ async fn a_label_above_32767_is_kept() {
     let Some(db) = TestDb::new("account_label").await else { return };
     let (_, label) = db
         .ledger
-        .create_customer(NewCustomer { label: Some(40_000), ..new(Billing::Prepaid) })
+        .create_customer(NewCustomer { label: Label::Given(40_000), ..new(Billing::Prepaid) })
         .await
         .unwrap();
-    assert_eq!(label, 40_000);
+    assert_eq!(label, Some(40_000));
     let (_, next) = db.ledger.create_customer(new(Billing::Prepaid)).await.unwrap();
-    assert_eq!(next, 40_001);
+    assert_eq!(next, Some(40_001));
     db.finish().await;
 }
 

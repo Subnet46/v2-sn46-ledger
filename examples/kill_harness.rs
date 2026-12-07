@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use sn46_ledger::account::{Billing, Deposit, DepositKind, NewCustomer};
+use sn46_ledger::account::{Billing, Deposit, DepositKind, Label, NewCustomer};
 use sn46_ledger::{LeaseAnswer, LeaseAsk, Ledger, ReturnOf};
 use sn46_types::ids::{
     AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId,
@@ -325,7 +325,7 @@ async fn main() {
             let (c, _) = ledger
                 .create_customer(NewCustomer {
                     billing: Billing::Prepaid,
-                    label: None,
+                    label: Label::Next,
                     ceiling_per_day: None,
                     now: now(),
                 })

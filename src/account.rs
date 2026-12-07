@@ -67,6 +67,8 @@ pub enum DepositKind {
     Migration,
     /// Funds the canary customer's pot: on us (P5, X6; Codex 7).
     Canary,
+    /// What a hotkey spent at our service on chain, 1 gamma = 1 USD (ADR 0030).
+    Gamma,
 }
 
 impl DepositKind {
@@ -77,10 +79,11 @@ impl DepositKind {
             Self::Reversal => "reversal",
             Self::Migration => "migration",
             Self::Canary => "canary",
+            Self::Gamma => "gamma",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Topup, Self::Promo, Self::Reversal, Self::Migration, Self::Canary]
+        [Self::Topup, Self::Promo, Self::Reversal, Self::Migration, Self::Canary, Self::Gamma]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -88,17 +91,26 @@ impl DepositKind {
         match self {
             Self::Promo => Funding::Promo,
             Self::Canary => Funding::Canary,
-            Self::Topup | Self::Reversal | Self::Migration => Funding::Cash,
+            Self::Topup | Self::Reversal | Self::Migration | Self::Gamma => Funding::Cash,
         }
     }
+}
+
+/// The access line's `k=` of a new customer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    Given(u16),
+    /// The next free one.
+    Next,
+    /// None: a hotkey customer (ADR 0030), so automatic accounts cannot use up the label space.
+    Unlabelled,
 }
 
 /// A new customer.
 #[derive(Debug, Clone, Copy)]
 pub struct NewCustomer {
     pub billing: Billing,
-    /// The access line's `k=`; the next free label when `None`.
-    pub label: Option<u16>,
+    pub label: Label,
     /// The daily ceiling of an invoiced customer, in units.
     pub ceiling_per_day: Option<u64>,
     pub now: UnixMillis,
@@ -161,7 +173,7 @@ impl Ledger {
     pub async fn create_customer(
         &self,
         new: NewCustomer,
-    ) -> Result<(CustomerId, u16), LedgerError> {
+    ) -> Result<(CustomerId, Option<u16>), LedgerError> {
         if (new.billing == Billing::Invoiced) != new.ceiling_per_day.is_some() {
             return Err(LedgerError::Range("an invoiced customer, and only one, has a ceiling"));
         }
@@ -243,20 +255,22 @@ impl Ledger {
     }
 
     /// The customer's label (the number the access line writes as `k=`, v1's client label:
-    /// RouterPlus is 1) and billing mode (the canary customer is served by its pin, P5).
+    /// RouterPlus is 1; none for a hotkey customer) and billing mode (the canary customer is served
+    /// by its pin, P5).
     pub async fn profile(
         &self,
         customer: CustomerId,
-    ) -> Result<Option<(u16, Billing)>, LedgerError> {
+    ) -> Result<Option<(Option<u16>, Billing)>, LedgerError> {
         let mut conn = self.conn().await?;
-        let found: Option<(i32, String)> = customers::table
+        let found: Option<(Option<i32>, String)> = customers::table
             .filter(customers::id.eq(customer_db(customer)?))
             .select((customers::label, customers::billing))
             .first(&mut conn)
             .await
             .optional()?;
         let Some((label, billing)) = found else { return Ok(None) };
-        let label = u16::try_from(label).map_err(|_| LedgerError::Range("label"))?;
+        let label =
+            label.map(u16::try_from).transpose().map_err(|_| LedgerError::Range("label"))?;
         let billing = Billing::parse(&billing).ok_or(LedgerError::Range("billing"))?;
         Ok(Some((label, billing)))
     }
@@ -412,14 +426,22 @@ impl Ledger {
     ) -> Result<(), LedgerError> {
         let plus = NewCustomer {
             billing: Billing::Invoiced,
-            label: Some(1),
+            label: Label::Given(1),
             ceiling_per_day: Some(keys.ceiling_per_day),
             now,
         };
-        let internal =
-            NewCustomer { billing: Billing::Promo, label: Some(2), ceiling_per_day: None, now };
-        let canary_new =
-            NewCustomer { billing: Billing::Canary, label: Some(3), ceiling_per_day: None, now };
+        let internal = NewCustomer {
+            billing: Billing::Promo,
+            label: Label::Given(2),
+            ceiling_per_day: None,
+            now,
+        };
+        let canary_new = NewCustomer {
+            billing: Billing::Canary,
+            label: Label::Given(3),
+            ceiling_per_day: None,
+            now,
+        };
         let mut conn = self.conn().await?;
         conn.transaction(async |conn| {
             for (new, key) in [
@@ -444,21 +466,22 @@ impl Ledger {
     }
 }
 
-async fn create(
+pub(crate) async fn create(
     conn: &mut AsyncPgConnection,
     new: NewCustomer,
-) -> Result<(CustomerId, u16), LedgerError> {
+) -> Result<(CustomerId, Option<u16>), LedgerError> {
     // One new customer at a time: ids and labels are the next free ones.
     crate::settle::exclusive(conn, CUSTOMER_LOCK, "customer creation").await?;
     let top: Option<i64> =
         customers::table.select(diesel::dsl::max(customers::id)).first(conn).await?;
     let id = top.unwrap_or(0).checked_add(1).ok_or(LedgerError::Range("customer"))?;
     let label = match new.label {
-        Some(label) => i32::from(label),
-        None => {
+        Label::Given(label) => Some(i32::from(label)),
+        Label::Unlabelled => None,
+        Label::Next => {
             let top: Option<i32> =
                 customers::table.select(diesel::dsl::max(customers::label)).first(conn).await?;
-            top.unwrap_or(0).checked_add(1).ok_or(LedgerError::Range("label"))?
+            Some(top.unwrap_or(0).checked_add(1).ok_or(LedgerError::Range("label"))?)
         }
     };
     diesel::insert_into(customers::table)
@@ -483,10 +506,14 @@ async fn create(
         .execute(conn)
         .await?;
     let customer = CustomerId::new(u64::try_from(id).map_err(|_| LedgerError::Range("customer"))?);
-    Ok((customer, u16::try_from(label).map_err(|_| LedgerError::Range("label"))?))
+    let label = label.map(u16::try_from).transpose().map_err(|_| LedgerError::Range("label"))?;
+    Ok((customer, label))
 }
 
-async fn deposit(conn: &mut AsyncPgConnection, d: &Deposit) -> Result<Deposited, LedgerError> {
+pub(crate) async fn deposit(
+    conn: &mut AsyncPgConnection,
+    d: &Deposit,
+) -> Result<Deposited, LedgerError> {
     let customer = customer_db(d.customer)?;
     let pot = pot_db(d.kind.pot());
     // The pot's wallet may be new (a first promo).

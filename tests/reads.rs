@@ -8,7 +8,7 @@ mod common;
 
 use common::{Rec, TestDb};
 use serde_json::Value;
-use sn46_ledger::account::{Billing, Deposit, DepositKind, NewCustomer, key_hash};
+use sn46_ledger::account::{Billing, Deposit, DepositKind, Label, NewCustomer, key_hash};
 use sn46_ledger::miners::{GAP_WAIT_MILLIS, MinerBook};
 use sn46_types::ids::{CustomerId, Hotkey, UnixMillis};
 use sn46_types::record::{HedgeRole, Seq, SettlementRecord};
@@ -44,7 +44,7 @@ async fn serve(
 async fn prepaid(db: &TestDb, cash: i64) -> CustomerId {
     let new = NewCustomer {
         billing: Billing::Prepaid,
-        label: None,
+        label: Label::Next,
         ceiling_per_day: None,
         now: UnixMillis::new(NOW),
     };

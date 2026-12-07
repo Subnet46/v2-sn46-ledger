@@ -6,7 +6,7 @@ pub mod ledger {
     diesel::table! {
         ledger.customers (id) {
             id -> BigInt,
-            label -> Integer,
+            label -> Nullable<Integer>,
             billing -> Text,
             created_ms -> BigInt,
         }
@@ -131,7 +131,44 @@ pub mod ledger {
             at_ms -> BigInt,
         }
     }
+    diesel::table! {
+        ledger.hotkeys (hotkey) {
+            hotkey -> Text,
+            customer -> BigInt,
+            created_ms -> BigInt,
+        }
+    }
+    diesel::table! {
+        ledger.gamma_marks (netuid, service, hotkey) {
+            netuid -> Integer,
+            service -> Text,
+            hotkey -> Text,
+            subnet_counter -> BigInt,
+            total -> BigInt,
+            block -> BigInt,
+        }
+    }
+    diesel::table! {
+        ledger.gamma_progress (netuid, service) {
+            netuid -> Integer,
+            service -> Text,
+            subnet_counter -> BigInt,
+            scanned_block -> BigInt,
+            scanned_ms -> BigInt,
+        }
+    }
+    diesel::table! {
+        ledger.btauth_nonces (hotkey, nonce) {
+            hotkey -> Text,
+            nonce -> BigInt,
+            seen_ms -> BigInt,
+        }
+    }
     diesel::allow_tables_to_appear_in_same_query!(
+        hotkeys,
+        gamma_marks,
+        gamma_progress,
+        btauth_nonces,
         refunds,
         customers,
         keys,

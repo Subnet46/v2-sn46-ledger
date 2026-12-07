@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Rec, TestDb};
-use sn46_ledger::account::{Billing, Deposit, DepositKind, NewCustomer};
+use sn46_ledger::account::{Billing, Deposit, DepositKind, Label, NewCustomer};
 use sn46_ledger::{DirectAsk, LeaseAnswer, LeaseAsk, Ledger, LedgerError};
 use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
 use sn46_types::money::Funding;
@@ -22,7 +22,7 @@ async fn funded(db: &TestDb, amount: u64) -> CustomerId {
         .ledger
         .create_customer(NewCustomer {
             billing: Billing::Prepaid,
-            label: None,
+            label: Label::Next,
             ceiling_per_day: None,
             now: at,
         })

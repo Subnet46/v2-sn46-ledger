@@ -1,7 +1,8 @@
 //! The account API (`/account/v1`, PRD P2): v1's paths and field names for what sn46-web needs —
 //! customers, keys, deposits once per reference, balances, usage per day and per request, and the
 //! credit history. Behind its own bearer token, compared in constant time; on loopback or behind
-//! HAProxy. One public read without the token: `/public/v1/miners`, per-miner aggregates.
+//! HAProxy. One public read without the token: `/public/v1/miners`, per-miner aggregates. One
+//! write behind its own token: `/account/v1/gamma/credit`, control's gamma crediter (ADR 0030).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -11,10 +12,11 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sn46_types::ids::{CustomerId, KeyId, UnixMillis};
+use sn46_types::ids::{Block, CustomerId, Hotkey, KeyId, Netuid, UnixMillis};
 use tokio::net::TcpListener;
 
-use crate::account::{Billing, Deposit, DepositKind, Deposited, NewCustomer, PotView};
+use crate::account::{Billing, Deposit, DepositKind, Deposited, Label, NewCustomer, PotView};
+use crate::gamma::{GAMMA_PAGE_MAX, GammaPage};
 use crate::miners::MinerBook;
 use crate::reads::{CreditView, KeyView, RequestCursor, RequestView};
 use crate::{Ledger, LedgerError};
@@ -43,9 +45,26 @@ struct Call<'a> {
     query: &'a str,
 }
 
+/// The gamma crediter's access: a token of its own that opens `/account/v1/gamma/credit` and
+/// nothing else, for one netuid and service hotkey (ADR 0030).
+#[derive(Clone)]
+pub struct GammaAccess {
+    pub token: String,
+    pub netuid: Netuid,
+    pub service: Hotkey,
+}
+
+impl std::fmt::Debug for GammaAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the token.
+        f.debug_struct("GammaAccess").field("netuid", &self.netuid).finish_non_exhaustive()
+    }
+}
+
 struct Api {
     ledger: Ledger,
     token: Vec<u8>,
+    gamma: Option<GammaAccess>,
     body_timeout: std::time::Duration,
     /// The miners book and its last rendering (time, body); one refresh at a time.
     miners: tokio::sync::Mutex<(MinerBook, Option<(i64, Bytes)>)>,
@@ -115,10 +134,23 @@ pub async fn serve_with(
     token: String,
     limits: Limits,
 ) -> std::io::Result<()> {
+    serve_all(ledger, listener, token, limits, None).await
+}
+
+/// As `serve_with`, with the gamma crediter's route open to `gamma` when given.
+pub async fn serve_all(
+    ledger: Ledger,
+    listener: TcpListener,
+    token: String,
+    limits: Limits,
+    gamma: Option<GammaAccess>,
+) -> std::io::Result<()> {
     debug_assert!(token.len() >= 32, "an API token of at least 32 characters");
+    debug_assert!(gamma.as_ref().is_none_or(|g| g.token.len() >= 32 && g.token != token));
     let api = Arc::new(Api {
         ledger,
         token: token.into_bytes(),
+        gamma,
         body_timeout: limits.body_timeout,
         miners: tokio::sync::Mutex::new((MinerBook::new(), None)),
     });
@@ -146,13 +178,7 @@ pub async fn serve_with(
 
 impl Api {
     fn authorised(&self, req: &Request<Incoming>) -> bool {
-        let Some(given) =
-            req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        else {
-            return false;
-        };
-        let Some(given) = given.strip_prefix("Bearer ") else { return false };
-        aws_lc_rs::constant_time::verify_slices_are_equal(given.as_bytes(), &self.token).is_ok()
+        bearer_is(req, &self.token)
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Reply {
@@ -162,6 +188,9 @@ impl Api {
             } else {
                 detail(StatusCode::METHOD_NOT_ALLOWED, "method")
             };
+        }
+        if req.uri().path() == "/account/v1/gamma/credit" {
+            return self.gamma_credit(req).await;
         }
         if !self.authorised(&req) {
             return detail(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -247,7 +276,8 @@ impl Api {
             Some(Ok(c)) => Some(c),
             Some(Err(_)) => return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid ceiling"),
         };
-        let new = NewCustomer { billing, label: asked.label, ceiling_per_day: ceiling, now: now() };
+        let label = asked.label.map_or(Label::Next, Label::Given);
+        let new = NewCustomer { billing, label, ceiling_per_day: ceiling, now: now() };
         match self.ledger.create_customer(new).await {
             Ok((id, label)) => reply(
                 StatusCode::CREATED,
@@ -281,6 +311,41 @@ impl Api {
         }
     }
 
+    /// One page of a gamma scan, from control's crediter only (its token, its netuid and service).
+    async fn gamma_credit(&self, req: Request<Incoming>) -> Reply {
+        let Some(access) = &self.gamma else {
+            return detail(StatusCode::NOT_FOUND, "no such route");
+        };
+        if !bearer_is(&req, access.token.as_bytes()) {
+            return detail(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        if req.method() != Method::POST {
+            return detail(StatusCode::METHOD_NOT_ALLOWED, "method");
+        }
+        let reading = Limited::new(req.into_body(), BODY_BYTES_MAX).collect();
+        let body = match tokio::time::timeout(self.body_timeout, reading).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return detail(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
+            Err(_) => return detail(StatusCode::REQUEST_TIMEOUT, "body too slow"),
+        };
+        let Some(page) = gamma_page(&body, now()) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid gamma page");
+        };
+        if page.netuid != access.netuid || page.service != access.service {
+            return detail(StatusCode::FORBIDDEN, "another netuid or service");
+        }
+        match self.ledger.credit_gamma(&page).await {
+            Ok(done) => reply(
+                StatusCode::OK,
+                &json!({
+                    "credited_hotkeys": done.hotkeys,
+                    "credited_units": done.units.to_string(),
+                }),
+            ),
+            Err(e) => failure(&e),
+        }
+    }
+
     async fn credit(&self, customer: CustomerId, body: &Bytes) -> Reply {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -298,6 +363,10 @@ impl Api {
         else {
             return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid credit");
         };
+        // Gamma credit comes only from the chain, through the crediter's route.
+        if kind == DepositKind::Gamma {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid credit");
+        }
         let d = Deposit { customer, kind, amount, reference: asked.reference, at: now() };
         match self.ledger.deposit(d).await {
             Ok(Deposited::Recorded) => reply(StatusCode::CREATED, &json!({ "repeated": false })),
@@ -339,6 +408,48 @@ impl Api {
             Err(e) => failure(&e),
         }
     }
+}
+
+fn bearer_is(req: &Request<Incoming>, token: &[u8]) -> bool {
+    let Some(given) = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(given) = given.strip_prefix("Bearer ") else { return false };
+    aws_lc_rs::constant_time::verify_slices_are_equal(given.as_bytes(), token).is_ok()
+}
+
+/// A gamma page as control posts it: numbers as decimal strings (JSON numbers lose precision),
+/// hotkeys as ss58, at most `GAMMA_PAGE_MAX` totals.
+fn gamma_page(body: &Bytes, at: UnixMillis) -> Option<GammaPage> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Asked {
+        netuid: u16,
+        service: String,
+        counter: String,
+        block: String,
+        last: bool,
+        totals: Vec<(String, String)>,
+    }
+    let asked = serde_json::from_slice::<Asked>(body).ok()?;
+    if asked.totals.len() > GAMMA_PAGE_MAX {
+        return None;
+    }
+    let totals = asked
+        .totals
+        .iter()
+        .map(|(hotkey, total)| Some((hotkey.parse::<Hotkey>().ok()?, total.parse::<u64>().ok()?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(GammaPage {
+        netuid: Netuid::new(asked.netuid),
+        service: asked.service.parse().ok()?,
+        counter: asked.counter.parse().ok()?,
+        block: Block::new(asked.block.parse().ok()?),
+        totals,
+        last: asked.last,
+        at,
+    })
 }
 
 fn pot_json(p: &PotView) -> Value {

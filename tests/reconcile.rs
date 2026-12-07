@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Rec, TestDb};
-use sn46_ledger::account::{Billing, Deposit, DepositKind, NewCustomer};
+use sn46_ledger::account::{Billing, Deposit, DepositKind, Label, NewCustomer};
 use sn46_ledger::{DirectAsk, LeaseAnswer, LeaseAsk, ReturnOf};
 use sn46_types::ids::{Model, RequestId, RouterInstance, UnixMillis};
 use sn46_types::money::Funding;
@@ -20,8 +20,12 @@ const NOW: u64 = 1_800_000_000_000;
 async fn reconcile_is_clean_after_traffic_and_finds_every_tampered_number() {
     let Some(db) = TestDb::new("reconcile").await else { return };
     let at = UnixMillis::new(NOW);
-    let new =
-        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let new = NewCustomer {
+        billing: Billing::Prepaid,
+        label: Label::Next,
+        ceiling_per_day: None,
+        now: at,
+    };
     let (c, _) = db.ledger.create_customer(new).await.unwrap();
     let deposit = Deposit {
         customer: c,
@@ -111,7 +115,7 @@ async fn reconcile_is_clean_after_traffic_and_finds_every_tampered_number() {
     // Codex pass 3, 7: an invoiced wallet's usage is checked against the journal too.
     let new_inv = NewCustomer {
         billing: Billing::Invoiced,
-        label: None,
+        label: Label::Next,
         ceiling_per_day: Some(100 * USD),
         now: at,
     };
@@ -155,8 +159,12 @@ async fn reconcile_is_clean_when_miners_are_owed_cost_plus_bonus() {
     use sn46_types::units::{PerToken, Rate, RateCard, TokenCounts, Tokens};
     let Some(db) = TestDb::new("reconcile_cost_plus").await else { return };
     let at = UnixMillis::new(NOW);
-    let new =
-        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let new = NewCustomer {
+        billing: Billing::Prepaid,
+        label: Label::Next,
+        ceiling_per_day: None,
+        now: at,
+    };
     let (c, _) = db.ledger.create_customer(new).await.unwrap();
     let deposit = Deposit {
         customer: c,
@@ -222,8 +230,12 @@ fn hex(bytes: &[u8]) -> String {
 async fn control_reads_the_traffic_mix_and_no_record() {
     let Some(db) = TestDb::new("traffic_mix").await else { return };
     let at = UnixMillis::new(NOW);
-    let new =
-        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let new = NewCustomer {
+        billing: Billing::Prepaid,
+        label: Label::Next,
+        ceiling_per_day: None,
+        now: at,
+    };
     let (c, _) = db.ledger.create_customer(new).await.unwrap();
     let deposit = Deposit {
         customer: c,
@@ -234,7 +246,7 @@ async fn control_reads_the_traffic_mix_and_no_record() {
     };
     db.ledger.deposit(deposit).await.unwrap();
     let (broke, _) =
-        db.ledger.create_customer(NewCustomer { label: None, ..new.clone() }).await.unwrap();
+        db.ledger.create_customer(NewCustomer { label: Label::Next, ..new }).await.unwrap();
     let rec = |request, expected_cached, funding| Rec {
         request,
         customer: c.get(),
@@ -316,8 +328,12 @@ async fn control_reads_the_traffic_mix_and_no_record() {
 async fn each_model_has_its_own_traffic_mix() {
     let Some(db) = TestDb::new("traffic_mix_of").await else { return };
     let at = UnixMillis::new(NOW);
-    let new =
-        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let new = NewCustomer {
+        billing: Billing::Prepaid,
+        label: Label::Next,
+        ceiling_per_day: None,
+        now: at,
+    };
     let (c, _) = db.ledger.create_customer(new).await.unwrap();
     let deposit = Deposit {
         customer: c,

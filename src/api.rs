@@ -334,6 +334,7 @@ impl Api {
                 &json!({ "days": rows.iter().map(|d| json!({
                 "day": d.day, "requests": d.requests,
                 "charged_units": d.charged.to_string(), "collected_units": d.collected.to_string(),
+                "credited_units": d.credited.to_string(),
             })).collect::<Vec<_>>() }),
             ),
             Err(e) => failure(&e),

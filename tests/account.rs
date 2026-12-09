@@ -227,6 +227,54 @@ async fn usage_is_summed_per_day_and_the_relay_import_makes_three_customers() {
     db.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invoiced_customers_credit_shows_as_credited_on_its_day_and_leaves_charged_untouched() {
+    let Some(db) = TestDb::new("account_credited").await else { return };
+    const DAY: u64 = 86_400_000;
+    let invoiced =
+        NewCustomer { ceiling_per_day: Some(100 * 10_000_000_000), ..new(Billing::Invoiced) };
+    let (c, _) = db.ledger.create_customer(invoiced).await.unwrap();
+    let (other, _) = db.ledger.create_customer(new(Billing::Prepaid)).await.unwrap();
+    let rec = |request, at| {
+        let mut r = Rec { request, customer: c.get(), held: 100, priced: 100, ..Rec::default() }
+            .build()
+            .fields()
+            .to_owned();
+        r.at = UnixMillis::new(at);
+        sn46_types::record::SettlementRecord::new(r).unwrap()
+    };
+    let batch = [(Seq::new(1), rec(1, NOW)), (Seq::new(2), rec(2, NOW + 1))];
+    db.ledger.settle_batch(&batch, UnixMillis::new(NOW)).await.unwrap();
+    let at = |customer, kind, amount, reference: &str, at| Deposit {
+        at: UnixMillis::new(at),
+        ..deposit(customer, kind, amount, reference)
+    };
+    for d in [
+        at(c, DepositKind::Credit, 30, "goodwill-1", NOW + 5),
+        at(c, DepositKind::Credit, 12, "goodwill-2", NOW + 6),
+        // Two days on, a day without a settlement.
+        at(c, DepositKind::Credit, 50, "goodwill-3", NOW + 2 * DAY),
+        // Not credits, or not this customer's: never in `credited`.
+        at(c, DepositKind::Topup, 1_000, "stripe-1", NOW),
+        at(c, DepositKind::Promo, 1_000, "promo-1", NOW),
+        at(other, DepositKind::Credit, 70, "goodwill-4", NOW),
+    ] {
+        assert_eq!(db.ledger.deposit(d).await.unwrap(), Deposited::Recorded);
+    }
+    let day = i64::try_from(NOW / DAY).unwrap();
+    let usage = db.ledger.usage(c, day, 3).await.unwrap();
+    let rows: Vec<_> =
+        usage.iter().map(|d| (d.day, d.requests, d.charged, d.collected, d.credited)).collect();
+    assert_eq!(rows, [(day, 2, 200, 200, 42), (day + 2, 0, 0, 0, 50)]);
+    // The window bounds the credits as it does the settlements.
+    let first = db.ledger.usage(c, day, 2).await.unwrap();
+    assert_eq!((first.len(), first[0].credited), (1, 42));
+    assert!(db.ledger.usage(c, day + 3, 5).await.unwrap().is_empty());
+    let theirs = db.ledger.usage(other, day, 1).await.unwrap();
+    assert_eq!((theirs.len(), theirs[0].requests, theirs[0].credited), (1, 0, 70));
+    db.finish().await;
+}
+
 async fn http(
     addr: std::net::SocketAddr,
     method: &str,
@@ -280,6 +328,20 @@ async fn the_account_api_creates_credits_once_and_refuses_a_wrong_token() {
     assert!(body.contains(r#""cash_units":"60000000000""#), "{body}");
     let refused = r#"{"kind":"credit","amount_units":"-1","reference":"goodwill-2"}"#;
     assert_eq!(http(addr, "POST", &path, &token, refused).await.0, 422);
+    // The usage read shows the credit on its day (the API stamps it now), beside the charges.
+    let today =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            / 86_400_000;
+    let usage = format!("/account/v1/customers/{id}/usage?from_day={}&days=3", today - 1);
+    let (status, body) = http(addr, "GET", &usage, &token, "").await;
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let days = body["days"].as_array().unwrap();
+    assert_eq!(days.len(), 1, "{body}");
+    assert_eq!(
+        (&days[0]["credited_units"], &days[0]["charged_units"], &days[0]["requests"]),
+        (&serde_json::json!("10000000000"), &serde_json::json!("0"), &serde_json::json!(0))
+    );
     let (status, body) =
         http(addr, "POST", &format!("/account/v1/customers/{id}/keys"), &token, "").await;
     assert_eq!(status, 201, "{body}");

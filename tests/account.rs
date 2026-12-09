@@ -68,6 +68,47 @@ async fn a_deposit_counts_once_per_reference_and_a_reversal_cannot_take_leased_m
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_credit_counts_once_per_reference_and_a_non_positive_one_is_refused() {
+    let Some(db) = TestDb::new("account_credit").await else { return };
+    let (c, _) = db.ledger.create_customer(new(Billing::Prepaid)).await.unwrap();
+    assert_eq!(DepositKind::parse("credit"), Some(DepositKind::Credit));
+    assert_eq!(DepositKind::Credit.as_str(), "credit");
+    assert_eq!(
+        db.ledger.deposit(deposit(c, DepositKind::Credit, 3 * USD, "goodwill-1")).await.unwrap(),
+        Deposited::Recorded
+    );
+    assert_eq!(
+        db.ledger.deposit(deposit(c, DepositKind::Credit, 3 * USD, "goodwill-1")).await.unwrap(),
+        Deposited::Repeated
+    );
+    // The same reference with another amount, or as another kind, is not a repeat.
+    for other in [
+        deposit(c, DepositKind::Credit, 4 * USD, "goodwill-1"),
+        deposit(c, DepositKind::Topup, 3 * USD, "goodwill-1"),
+    ] {
+        assert!(matches!(db.ledger.deposit(other).await, Err(LedgerError::NotYours(_))));
+    }
+    for amount in [0, -USD] {
+        assert!(matches!(
+            db.ledger.deposit(deposit(c, DepositKind::Credit, amount, "goodwill-2")).await,
+            Err(LedgerError::Range(_))
+        ));
+    }
+    // It is cash: one pot, holding the credit once.
+    let pots = db.ledger.pots(c, UnixMillis::new(NOW)).await.unwrap();
+    assert_eq!(pots.len(), 1);
+    assert_eq!(
+        (pots[0].funding, pots[0].cash, pots[0].free),
+        (sn46_types::money::Funding::Cash, 3 * USD, 3 * USD)
+    );
+    assert_eq!(
+        db.value("SELECT count(*) AS v FROM ledger.deposits WHERE kind = 'credit'").await,
+        1
+    );
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_label_above_32767_is_kept() {
     // Codex pass 3, 6: a label is any u16 above 0.
     let Some(db) = TestDb::new("account_label").await else { return };
@@ -231,6 +272,14 @@ async fn the_account_api_creates_credits_once_and_refuses_a_wrong_token() {
         http(addr, "GET", &format!("/account/v1/customers/{id}"), &token, "").await;
     assert_eq!(status, 200);
     assert!(body.contains(r#""cash_units":"50000000000""#), "{body}");
+    let goodwill = r#"{"kind":"credit","amount_units":"10000000000","reference":"goodwill-1"}"#;
+    let path = format!("/account/v1/customers/{id}/credit");
+    assert_eq!(http(addr, "POST", &path, &token, goodwill).await.0, 201);
+    assert_eq!(http(addr, "POST", &path, &token, goodwill).await.0, 200);
+    let (_, body) = http(addr, "GET", &format!("/account/v1/customers/{id}"), &token, "").await;
+    assert!(body.contains(r#""cash_units":"60000000000""#), "{body}");
+    let refused = r#"{"kind":"credit","amount_units":"-1","reference":"goodwill-2"}"#;
+    assert_eq!(http(addr, "POST", &path, &token, refused).await.0, 422);
     let (status, body) =
         http(addr, "POST", &format!("/account/v1/customers/{id}/keys"), &token, "").await;
     assert_eq!(status, 201, "{body}");

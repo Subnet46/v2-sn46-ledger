@@ -145,6 +145,73 @@ async fn reconcile_is_clean_after_traffic_and_finds_every_tampered_number() {
     db.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepaid_customers_credit_raises_their_free_balance_and_reconcile_stays_clean() {
+    let Some(db) = TestDb::new("reconcile_credit_prepaid").await else { return };
+    let at = UnixMillis::new(NOW);
+    let new =
+        NewCustomer { billing: Billing::Prepaid, label: None, ceiling_per_day: None, now: at };
+    let (c, _) = db.ledger.create_customer(new).await.unwrap();
+    let deposit = |kind, usd: u64, reference: &str| Deposit {
+        customer: c,
+        kind,
+        amount: i64::try_from(usd * USD).unwrap(),
+        reference: reference.into(),
+        at,
+    };
+    db.ledger.deposit(deposit(DepositKind::Topup, 10, "t-1")).await.unwrap();
+    let spent = Rec { customer: c.get(), held: USD, priced: USD, owed: USD / 2, ..Rec::default() };
+    db.ledger.settle_batch(&[(Seq::new(1), spent.build())], at).await.unwrap();
+    let free = async || db.ledger.free_balance(c, Funding::Cash, at).await.unwrap().get();
+    assert_eq!(free().await, 9 * USD);
+    db.ledger.deposit(deposit(DepositKind::Credit, 3, "goodwill-1")).await.unwrap();
+    assert_eq!(free().await, 12 * USD);
+    let found = db.ledger.reconcile().await.unwrap();
+    assert!(found.clean(), "{:?}", found.mismatches);
+    // The credit is in the journal the cash is recomputed from: without its row, cash is off.
+    db.ledger.deposit(deposit(DepositKind::Credit, 3, "goodwill-1")).await.unwrap();
+    assert_eq!(free().await, 12 * USD, "a repeat adds nothing");
+    assert!(db.ledger.reconcile().await.unwrap().clean());
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invoiced_customers_credit_leaves_the_ceiling_and_free_untouched_and_reconciles() {
+    let Some(db) = TestDb::new("reconcile_credit_invoiced").await else { return };
+    let at = UnixMillis::new(NOW);
+    let new = NewCustomer {
+        billing: Billing::Invoiced,
+        label: None,
+        ceiling_per_day: Some(100 * USD),
+        now: at,
+    };
+    let (c, _) = db.ledger.create_customer(new).await.unwrap();
+    let charge =
+        |request| Rec { request, customer: c.get(), held: USD, priced: USD, ..Rec::default() };
+    db.ledger.settle_batch(&[(Seq::new(1), charge(1).build())], at).await.unwrap();
+    let used = format!("SELECT ceiling_used AS v FROM ledger.wallets WHERE customer = {}", c.get());
+    let free = async || db.ledger.free_balance(c, Funding::Cash, at).await.unwrap().get();
+    assert_eq!((db.value(&used).await, free().await), (i64::try_from(USD).unwrap(), 99 * USD));
+    let credit = Deposit {
+        customer: c,
+        kind: DepositKind::Credit,
+        amount: i64::try_from(5 * USD).unwrap(),
+        reference: "goodwill-1".into(),
+        at,
+    };
+    db.ledger.deposit(credit).await.unwrap();
+    assert_eq!((db.value(&used).await, free().await), (i64::try_from(USD).unwrap(), 99 * USD));
+    assert!(db.ledger.reconcile().await.unwrap().clean());
+    // The next charge counts against the ceiling as before; the credit's cash is not spent.
+    db.ledger.settle_batch(&[(Seq::new(2), charge(2).build())], at).await.unwrap();
+    assert_eq!((db.value(&used).await, free().await), (i64::try_from(2 * USD).unwrap(), 98 * USD));
+    let pots = db.ledger.pots(c, at).await.unwrap();
+    assert_eq!((pots.len(), pots[0].cash), (1, i64::try_from(5 * USD).unwrap()));
+    let found = db.ledger.reconcile().await.unwrap();
+    assert!(found.clean(), "{:?}", found.mismatches);
+    db.finish().await;
+}
+
 /// Cost-plus (ADR 0003 addendum): a miner is owed its provider's cost plus a speed bonus, which
 /// may exceed what the customer was priced. Such settlements are stored as written and reconcile
 /// clean, and the miner's earnings are their sum.

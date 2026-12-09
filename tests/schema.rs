@@ -87,6 +87,39 @@ async fn the_api_role_reads_payout_lines_and_nothing_else_of_the_validator() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_api_role_records_a_credit_and_an_unknown_kind_is_refused() {
+    let Some(db) = TestDb::new("credit_kind").await else { return };
+    db.customer(1, "prepaid", 1, 0, None).await;
+    let insert = |kind: &str| {
+        format!(
+            "INSERT INTO ledger.deposits (reference, customer, pot, amount, kind, at_ms) \
+             VALUES ('ref-{kind}', 1, 1, 1, '{kind}', 0)"
+        )
+    };
+    for kind in ["topup", "promo", "reversal", "migration", "canary", "credit"] {
+        db.as_role("sn46_api", &insert(kind)).await.unwrap();
+    }
+    assert!(db.sql(&insert("gift")).await.is_err());
+    // The whole deposit as the API's role, which is what `sn46-ledger credit` runs as.
+    let as_api = format!("{}?options=-c%20role%3Dsn46_api", db.url);
+    let ledger = sn46_ledger::Ledger::connect(&as_api, 2).unwrap();
+    let credit = sn46_ledger::account::Deposit {
+        customer: sn46_types::ids::CustomerId::new(1),
+        kind: sn46_ledger::account::DepositKind::Credit,
+        amount: 7,
+        reference: "goodwill-1".into(),
+        at: sn46_types::ids::UnixMillis::new(1),
+    };
+    assert_eq!(ledger.deposit(credit).await.unwrap(), sn46_ledger::account::Deposited::Recorded);
+    assert_eq!(db.value("SELECT cash AS v FROM ledger.wallets WHERE customer = 1").await, 7);
+    assert!(
+        ledger.reconcile().await.is_err(),
+        "the control: this pool is the API's role, which may not read the leases"
+    );
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wallet_cannot_lease_more_than_its_cash() {
     let Some(db) = TestDb::new("wallet_check").await else { return };
     db.sql("INSERT INTO ledger.customers VALUES (1, 1, 'prepaid', 0)").await.unwrap();

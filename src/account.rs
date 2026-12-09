@@ -67,6 +67,9 @@ pub enum DepositKind {
     Migration,
     /// Funds the canary customer's pot: on us (P5, X6; Codex 7).
     Canary,
+    /// Goodwill an operator gives a customer: cash, a positive amount. A prepaid customer may
+    /// spend it; an invoiced one's admission ignores cash, so theirs only shows on the invoice.
+    Credit,
 }
 
 impl DepositKind {
@@ -77,10 +80,11 @@ impl DepositKind {
             Self::Reversal => "reversal",
             Self::Migration => "migration",
             Self::Canary => "canary",
+            Self::Credit => "credit",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Topup, Self::Promo, Self::Reversal, Self::Migration, Self::Canary]
+        [Self::Topup, Self::Promo, Self::Reversal, Self::Migration, Self::Canary, Self::Credit]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -88,7 +92,7 @@ impl DepositKind {
         match self {
             Self::Promo => Funding::Promo,
             Self::Canary => Funding::Canary,
-            Self::Topup | Self::Reversal | Self::Migration => Funding::Cash,
+            Self::Topup | Self::Reversal | Self::Migration | Self::Credit => Funding::Cash,
         }
     }
 }

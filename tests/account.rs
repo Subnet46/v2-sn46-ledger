@@ -357,6 +357,53 @@ async fn the_account_api_creates_credits_once_and_refuses_a_wrong_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_credit_command_records_once_as_the_api_role_and_refuses_what_it_cannot_apply() {
+    let Some(db) = TestDb::new("account_credit_command").await else { return };
+    let (c, _) = db.ledger.create_customer(new(Billing::Prepaid)).await.unwrap();
+    // An operator's URL for a login in `sn46_api`: here the admin's, with that role set.
+    let url = format!("{}?options=-c%20role%3Dsn46_api", db.url);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sn46-ledger"))
+            .args(args)
+            .env("SN46_LEDGER_URL", &url)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let id = c.get().to_string();
+    let (code, out, err) = run(&["credit", &id, "30000000000", "goodwill-1"]);
+    assert_eq!((code, out.as_str()), (Some(0), "recorded\n"), "{err}");
+    let (code, out, err) = run(&["credit", &id, "30000000000", "goodwill-1"]);
+    assert_eq!((code, out.as_str()), (Some(0), "repeated\n"), "{err}");
+    let (code, _, err) = run(&["credit", &id, "40000000000", "goodwill-1"]);
+    assert_eq!(code, Some(1), "another amount under the same reference: {err}");
+    for amount in ["0", "-5"] {
+        let (code, out, _) = run(&["credit", &id, amount, "goodwill-2"]);
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{amount}");
+    }
+    let (code, _, err) = run(&["credit", "999", "5", "goodwill-3"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("customer"), "{err}");
+    for bad in [&["credit", &id, "ten", "goodwill-4"][..], &["credit", &id, "5"][..]] {
+        let (code, _, err) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}");
+        assert!(err.contains("credit <customer id> <amount units> <reference>"), "{err}");
+    }
+    let pots = db.ledger.pots(c, UnixMillis::new(NOW)).await.unwrap();
+    assert_eq!((pots.len(), pots[0].cash), (1, 3 * USD));
+    assert_eq!(db.value("SELECT count(*) AS v FROM ledger.deposits").await, 1);
+    assert_eq!(
+        db.value("SELECT count(*) AS v FROM ledger.deposits WHERE kind = 'credit'").await,
+        1
+    );
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_never_finishes_its_headers_is_closed() {
     // Codex pass 2, 6: idle half-requests must not hold the connection budget forever.
     let Some(db) = TestDb::new("account_slowloris").await else { return };

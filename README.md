@@ -13,7 +13,8 @@ wallets, so concurrent routers never deadlock on one customer.
 - `reconcile`: recompute every wallet and miner balance from the journal; a difference is an alert.
 - `refund`: refunds of charges whose stream was cut before its access line.
 - `account`, `reads`, `api`: customers, hashed keys, deposits, usage per day and per request, the
-  credit history, and the `/account/v1` HTTP API.
+  credit history, and the `/account/v1` HTTP API. A deposit of kind `credit` is goodwill an
+  operator gives a customer: cash, shown per day as `credited` in the usage read.
 - `miners`: the public per-miner totals (`GET /public/v1/miners`, no token), read forward from the
   journal and the payout lines.
 - `migrations/`: the schema, embedded and run by `sn46-ledger migrate`.
@@ -23,7 +24,9 @@ wallets, so concurrent routers never deadlock on one customer.
 `sn46-ledger <command>`, with the database URL in `SN46_LEDGER_URL`: `migrate`, `sweep` (one pass;
 run it every minute), `replay <spool dir> <router>`, `reconcile` (exit 1 on any difference), `api`
 (listens on `SN46_LEDGER_API_ADDR`, default `127.0.0.1:8146`, bearer token from the file named by
-`SN46_LEDGER_API_TOKEN_FILE`), `import-relay` (one-time customer import).
+`SN46_LEDGER_API_TOKEN_FILE`), `import-relay` (one-time customer import), `credit <customer id>
+<amount units> <reference>` (a goodwill credit, once per reference; with the URL of a login in the
+role `sn46_api`).
 
 ## Build and test
 

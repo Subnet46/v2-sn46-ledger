@@ -12,6 +12,11 @@
 //!                          (label 2) and the canary customer (label 3), keys hashed; the
 //!                          canary's new key is written to <canary key out> (mode 600),
 //!                          never printed
+//! credit <customer id> <amount units> <reference>
+//!                          a goodwill credit (deposit kind `credit`), applied once per
+//!                          reference; prints `recorded` or `repeated`. The URL is that of a
+//!                          login in the role `sn46_api` (the one `api` runs with), or the
+//!                          database owner's
 //! ```
 #![forbid(unsafe_code)]
 
@@ -20,14 +25,16 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use sn46_ledger::account::{Deposit, DepositKind, Deposited};
 use sn46_ledger::{Ledger, LedgerError};
 use sn46_log::Level;
 use sn46_log::sink::Logger;
-use sn46_types::ids::{RouterInstance, UnixMillis};
+use sn46_types::ids::{CustomerId, RouterInstance, UnixMillis};
 
 const USAGE: &str = "usage: sn46-ledger migrate | sweep | replay <spool dir> <router> \
     | reconcile | api \
-    | import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out>";
+    | import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out> \
+    | credit <customer id> <amount units> <reference>";
 
 fn now() -> UnixMillis {
     let since =
@@ -111,9 +118,37 @@ async fn run(url: &str, args: &[String], log: &Arc<Logger>) -> Result<bool, Ledg
             let Ok(ceiling) = ceiling.parse::<u64>() else { return Ok(false) };
             import_relay(url, [routerplus, internal, canary_out], ceiling).await?;
         }
+        ["credit", customer, amount, reference] => {
+            let (Ok(customer), Ok(amount)) = (customer.parse::<u64>(), amount.parse::<i64>())
+            else {
+                return Ok(false);
+            };
+            credit(url, CustomerId::new(customer), amount, reference).await?;
+        }
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Gives `customer` a goodwill credit of `amount` units, once per `reference`.
+async fn credit(
+    url: &str,
+    customer: CustomerId,
+    amount: i64,
+    reference: &str,
+) -> Result<(), LedgerError> {
+    let ledger = Ledger::connect(url, 2)?;
+    // Asked first: a deposit for an unknown customer would fail on the wallet's foreign key.
+    if !ledger.customer_exists(customer).await? {
+        return Err(LedgerError::NotFound("customer"));
+    }
+    let kind = DepositKind::Credit;
+    let deposit = Deposit { customer, kind, amount, reference: reference.to_string(), at: now() };
+    say(match ledger.deposit(deposit).await? {
+        Deposited::Recorded => "recorded",
+        Deposited::Repeated => "repeated",
+    });
+    Ok(())
 }
 
 /// Serves the account API until the process is stopped.

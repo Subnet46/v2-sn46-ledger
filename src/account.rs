@@ -67,6 +67,9 @@ pub enum DepositKind {
     Migration,
     /// Funds the canary customer's pot: on us (P5, X6; Codex 7).
     Canary,
+    /// Goodwill an operator gives a customer: cash, a positive amount. A prepaid customer may
+    /// spend it; an invoiced one's admission ignores cash, so theirs only shows on the invoice.
+    Credit,
 }
 
 impl DepositKind {
@@ -77,10 +80,11 @@ impl DepositKind {
             Self::Reversal => "reversal",
             Self::Migration => "migration",
             Self::Canary => "canary",
+            Self::Credit => "credit",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Topup, Self::Promo, Self::Reversal, Self::Migration, Self::Canary]
+        [Self::Topup, Self::Promo, Self::Reversal, Self::Migration, Self::Canary, Self::Credit]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -88,7 +92,7 @@ impl DepositKind {
         match self {
             Self::Promo => Funding::Promo,
             Self::Canary => Funding::Canary,
-            Self::Topup | Self::Reversal | Self::Migration => Funding::Cash,
+            Self::Topup | Self::Reversal | Self::Migration | Self::Credit => Funding::Cash,
         }
     }
 }
@@ -133,13 +137,25 @@ pub struct PotView {
     pub free: i64,
 }
 
-/// One day of a customer's usage: the invoice read.
+/// One day of a customer's usage: the invoice read. A day is listed when it has a settlement or
+/// a credit; a day with a credit and no settlement has `requests` and `charged` 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsageDay {
     pub day: i64,
     pub requests: i64,
+    /// What the day's settlements charged, less refunds; `credited` is never taken off it.
     pub charged: i64,
     pub collected: i64,
+    /// The customer's `credit` deposits written that day (by the deposit's time). A prepaid
+    /// customer has them in cash already; an invoiced customer's invoice for the day is
+    /// `charged` less `credited`.
+    pub credited: i64,
+}
+
+impl UsageDay {
+    const fn empty(day: i64) -> Self {
+        Self { day, requests: 0, charged: 0, collected: 0, credited: 0 }
+    }
 }
 
 pub fn key_hash(secret: &str) -> [u8; 32] {
@@ -317,50 +333,17 @@ impl Ledger {
         if days == 0 || days > USAGE_DAYS_MAX {
             return Err(LedgerError::Range("days"));
         }
-        let mut conn = self.conn().await?;
         let start = from_day.checked_mul(DAY_MILLIS).ok_or(LedgerError::Range("day"))?;
         let end = from_day
             .checked_add(i64::from(days))
             .and_then(|d| d.checked_mul(DAY_MILLIS))
             .ok_or(LedgerError::Range("day"))?;
-        let mut rows = settlements::table
-            .filter(settlements::customer.eq(customer_db(customer)?))
-            .filter(settlements::at_ms.ge(start).and(settlements::at_ms.lt(end)))
-            .select((
-                settlements::at_ms,
-                settlements::charged,
-                settlements::collected,
-                settlements::request,
-            ))
-            .load_stream::<(i64, i64, i64, Vec<u8>)>(&mut conn)
-            .await?;
-        // Added up here, streamed: diesel cannot type a GROUP BY on an expression, and a raw query
-        // is spent on nothing else (PRD P2).
-        let mut by_day: std::collections::BTreeMap<i64, UsageDay> =
-            std::collections::BTreeMap::new();
-        // A request counts once a day, however many attempts it settled (a hedge's two rows, a
-        // retry's), while the sums keep every row (Codex pass 4, 3).
-        let mut seen: std::collections::BTreeSet<(i64, Vec<u8>)> =
-            std::collections::BTreeSet::new();
-        while let Some(row) = futures_util::TryStreamExt::try_next(&mut rows).await? {
-            let (at, charged, collected, request) = row;
-            let day = at / DAY_MILLIS;
-            let entry = by_day.entry(day).or_insert(UsageDay {
-                day,
-                requests: 0,
-                charged: 0,
-                collected: 0,
-            });
-            if seen.insert((day, request)) {
-                entry.requests = entry.requests.saturating_add(1);
-            }
-            entry.charged = entry.charged.saturating_add(charged);
-            entry.collected = entry.collected.saturating_add(collected);
-        }
-        drop(rows);
+        let customer = customer_db(customer)?;
+        let mut conn = self.conn().await?;
+        let mut by_day = settled_by_day(&mut conn, customer, start, end).await?;
         // Refunds of unended answers (ADR 0025 addendum) net out on their settlement's day.
         let back: Vec<(i64, i64)> = refunds::table
-            .filter(refunds::customer.eq(customer_db(customer)?))
+            .filter(refunds::customer.eq(customer))
             .filter(refunds::settled_ms.ge(start).and(refunds::settled_ms.lt(end)))
             .select((refunds::settled_ms, refunds::amount))
             .load(&mut conn)
@@ -371,8 +354,59 @@ impl Ledger {
                 entry.collected = entry.collected.saturating_sub(amount);
             }
         }
+        // Credits count on the day they were written, with or without a settlement that day.
+        let credits: Vec<(i64, i64)> = deposits::table
+            .filter(deposits::customer.eq(customer))
+            .filter(deposits::kind.eq(DepositKind::Credit.as_str()))
+            .filter(deposits::at_ms.ge(start).and(deposits::at_ms.lt(end)))
+            .select((deposits::at_ms, deposits::amount))
+            .load(&mut conn)
+            .await?;
+        for (at, amount) in credits {
+            let day = at / DAY_MILLIS;
+            let entry = by_day.entry(day).or_insert(UsageDay::empty(day));
+            entry.credited =
+                entry.credited.checked_add(amount).ok_or(LedgerError::Range("credited"))?;
+        }
         Ok(by_day.into_values().collect())
     }
+}
+
+/// What `customer`'s settlements from `start` to before `end` (milliseconds) add up to per day.
+async fn settled_by_day(
+    conn: &mut AsyncPgConnection,
+    customer: i64,
+    start: i64,
+    end: i64,
+) -> Result<std::collections::BTreeMap<i64, UsageDay>, LedgerError> {
+    let mut rows = settlements::table
+        .filter(settlements::customer.eq(customer))
+        .filter(settlements::at_ms.ge(start).and(settlements::at_ms.lt(end)))
+        .select((
+            settlements::at_ms,
+            settlements::charged,
+            settlements::collected,
+            settlements::request,
+        ))
+        .load_stream::<(i64, i64, i64, Vec<u8>)>(conn)
+        .await?;
+    // Added up here, streamed: diesel cannot type a GROUP BY on an expression, and a raw query
+    // is spent on nothing else (PRD P2).
+    let mut by_day = std::collections::BTreeMap::new();
+    // A request counts once a day, however many attempts it settled (a hedge's two rows, a
+    // retry's), while the sums keep every row (Codex pass 4, 3).
+    let mut seen: std::collections::BTreeSet<(i64, Vec<u8>)> = std::collections::BTreeSet::new();
+    while let Some(row) = futures_util::TryStreamExt::try_next(&mut rows).await? {
+        let (at, charged, collected, request) = row;
+        let day = at / DAY_MILLIS;
+        let entry = by_day.entry(day).or_insert(UsageDay::empty(day));
+        if seen.insert((day, request)) {
+            entry.requests = entry.requests.saturating_add(1);
+        }
+        entry.charged = entry.charged.saturating_add(charged);
+        entry.collected = entry.collected.saturating_add(collected);
+    }
+    Ok(by_day)
 }
 
 /// The v1 relay's customers to import once (PRD P2, X6).

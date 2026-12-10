@@ -256,6 +256,28 @@ async fn credit_history_pages_newest_first() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_credit_history_shows_a_credit_by_its_kind() {
+    let Some(db) = TestDb::new("reads_credit_kind").await else { return };
+    let c = prepaid(&db, USD).await;
+    let d = Deposit {
+        customer: c,
+        kind: DepositKind::Credit,
+        amount: 2 * USD,
+        reference: "goodwill-1".into(),
+        at: UnixMillis::new(NOW + 9),
+    };
+    db.ledger.deposit(d).await.unwrap();
+    let page = db.ledger.credits(c, None, 10).await.unwrap();
+    assert_eq!(page.len(), 2, "the credit and the seed deposit");
+    assert_eq!(
+        (page[0].kind.as_str(), page[0].amount, page[0].reference.as_str(), page[0].at_ms),
+        ("credit", 2 * USD, "goodwill-1", i64::try_from(NOW + 9).unwrap())
+    );
+    assert_eq!(page[0].pot, page[1].pot, "a credit is cash, like the topup");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_public_miners_page_needs_no_token_and_shows_only_miner_totals() {
     let Some(db) = TestDb::new("reads_miners").await else { return };
     let (addr, server) = serve(&db).await;

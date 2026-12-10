@@ -384,3 +384,104 @@ async fn the_miner_book_counts_a_late_commit_once_and_gives_a_gap_up_after_the_w
     );
     db.finish().await;
 }
+
+/// What control reads for a miner's own earnings page, through functions that answer for one
+/// hotkey: owed per day, provider and model, the balance (paid, written off, queued, pending) and
+/// the payout lines; control's role reads no payout table and no other miner's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_miners_earnings_are_its_own_and_add_up() {
+    let Some(db) = TestDb::new("reads_miner_earnings").await else { return };
+    let c = prepaid(&db, USD).await;
+    let at = NOW;
+    let loser = {
+        let mut f = Rec {
+            request: 4,
+            attempt: 2,
+            customer: c.get(),
+            owed: 90,
+            hedge: HedgeRole::Loser,
+            uid: Some(5),
+            ..Rec::default()
+        }
+        .build()
+        .fields()
+        .to_owned();
+        f.at = UnixMillis::new(at - 1000);
+        SettlementRecord::new(f).unwrap()
+    };
+    let batch = [
+        (Seq::new(1), rec(1, c, at - 1000, Some(5))),
+        (Seq::new(2), rec(2, c, at - 2000, Some(5))),
+        (Seq::new(3), rec(3, c, at - 2 * 86_400_000, Some(5))),
+        (Seq::new(4), loser),
+        (Seq::new(5), rec(5, c, at - 1000, Some(5))),
+    ];
+    db.ledger.settle_batch(&batch, UnixMillis::new(at)).await.unwrap();
+    let (mine, other) = ("07".repeat(32), "08".repeat(32));
+    // The last row belongs to another miner.
+    db.sql(&format!(
+        "UPDATE ledger.settlements SET payee_hotkey = decode('{other}', 'hex') WHERE ledger_seq = \
+         (SELECT max(ledger_seq) FROM ledger.settlements)"
+    ))
+    .await
+    .unwrap();
+    // Three settled epochs close after the first, second and third settlement (90 owed each):
+    // 1 claims 90, is credited 30 and carries 60; 2 claims 150, is credited 170, 20 beyond its
+    // claim (the miner keeps it; it pays nothing down) and carries nothing; 3 claims 90, is
+    // credited nothing, writes off 5 as dust and carries 85. The hedge's loser is not settled.
+    let lines = [(1, 90, 30, 60, 0), (2, 150, 170, 0, 0), (3, 90, 0, 85, 5)];
+    for (epoch, claim, credited, carried, dust) in lines {
+        db.sql(&format!(
+            "INSERT INTO validator.epoch_watermarks SELECT {epoch}, ledger_seq, 0 FROM \
+             ledger.settlements ORDER BY ledger_seq OFFSET {} LIMIT 1",
+            epoch - 1
+        ))
+        .await
+        .unwrap();
+        db.sql(&format!(
+            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, 5, decode('{mine}', 'hex'), \
+             {claim}, {credited}, {carried}, {dust}, decode(repeat('00', 32), 'hex'))"
+        ))
+        .await
+        .unwrap();
+    }
+    let balance = |hotkey: &str, column: &str| {
+        format!("SELECT {column}::BIGINT AS v FROM ledger.miner_balance(decode('{hotkey}', 'hex'))")
+    };
+    assert_eq!(db.value(&balance(&mine, "owed")).await, 360, "the hedge's loser is owed too");
+    assert_eq!(db.value(&balance(&mine, "paid")).await, 200);
+    assert_eq!(db.value(&balance(&mine, "excess")).await, 20);
+    assert_eq!(db.value(&balance(&mine, "written_off")).await, 5);
+    assert_eq!(db.value(&balance(&mine, "queued")).await, 85, "the last line's carry");
+    assert_eq!(db.value(&balance(&mine, "pending")).await, 90, "after the settled watermark");
+    // owed = paid - excess + written off + queued + pending.
+    assert_eq!(200 - 20 + 5 + 85 + 90, 360);
+    assert_eq!(db.value(&balance(&other, "owed")).await, 90, "only its own row");
+    assert_eq!(db.value(&balance(&other, "paid")).await, 0);
+    let owed = |since: u64, column: &str| {
+        format!(
+            "SELECT sum({column})::BIGINT AS v FROM ledger.miner_owed(decode('{mine}', 'hex'), \
+             {since}::BIGINT)"
+        )
+    };
+    assert_eq!(db.value(&owed(0, "requests")).await, 3, "a hedge's loser is no request");
+    assert_eq!(db.value(&owed(0, "hedge_lost")).await, 1);
+    assert_eq!(db.value(&owed(0, "owed")).await, 360);
+    assert_eq!(db.value(&owed(at - 86_400_000, "requests")).await, 2);
+    assert_eq!(db.value(&owed(at - 86_400_000, "owed")).await, 270);
+    let lines = format!(
+        "SELECT count(*)::BIGINT AS v FROM ledger.miner_payouts(decode('{mine}', 'hex'), 200)"
+    );
+    let newest = format!("SELECT epoch AS v FROM ledger.miner_payouts(decode('{mine}', 'hex'), 1)");
+    assert_eq!(db.value(&newest).await, 3, "newest first");
+    assert_eq!(db.value(&lines).await, 3);
+    let call = format!("SELECT * FROM ledger.miner_balance(decode('{mine}', 'hex'))");
+    assert!(db.as_role("sn46_control", &call).await.is_ok());
+    let call = format!("SELECT * FROM ledger.miner_owed(decode('{mine}', 'hex'), 0::BIGINT)");
+    assert!(db.as_role("sn46_control", &call).await.is_ok());
+    let call = format!("SELECT * FROM ledger.miner_payouts(decode('{mine}', 'hex'), 5)");
+    assert!(db.as_role("sn46_control", &call).await.is_ok());
+    assert!(db.as_role("sn46_control", "SELECT * FROM validator.epoch_payouts").await.is_err());
+    assert!(db.as_role("sn46_control", "SELECT owed FROM ledger.settlements").await.is_err());
+    db.finish().await;
+}

@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "sn46-log"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=c055ed6fcbb8383536310a14c5c5440799d0967a#c055ed6fcbb8383536310a14c5c5440799d0967a"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=5786c2dc21fa60d1dd884e6cdefcb5f41fccceb4#5786c2dc21fa60d1dd884e6cdefcb5f41fccceb4"
 dependencies = [
  "serde",
  "sn46-types",
@@ -986,7 +986,7 @@ dependencies = [
 [[package]]
 name = "sn46-types"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=c055ed6fcbb8383536310a14c5c5440799d0967a#c055ed6fcbb8383536310a14c5c5440799d0967a"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=5786c2dc21fa60d1dd884e6cdefcb5f41fccceb4#5786c2dc21fa60d1dd884e6cdefcb5f41fccceb4"
 dependencies = [
  "blake2",
  "bs58",
@@ -1002,7 +1002,7 @@ dependencies = [
 [[package]]
 name = "sn46-wallet"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-wallet.git?rev=79ca5cfd55c6899062918680687c3329576edb44#79ca5cfd55c6899062918680687c3329576edb44"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-wallet.git?rev=bff4e587f6aa68c82f3a04adec8baf34492b8bdb#bff4e587f6aa68c82f3a04adec8baf34492b8bdb"
 dependencies = [
  "sn46-types",
  "thiserror",

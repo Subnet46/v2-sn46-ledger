@@ -1,7 +1,11 @@
 //! `sn46-ledger`: the ledger's binary (PRD P2). Every subcommand reads `SN46_LEDGER_URL`.
 //!
 //! ```text
-//! migrate                  create the roles and run the embedded migrations
+//! migrate [<reference validator hotkey>]
+//!                          create the roles and run the embedded migrations. The hotkey (SS58)
+//!                          is our own validator's: needed once, on a ledger that holds its
+//!                          summaries and payout lines from before validators were keyed by
+//!                          hotkey; they become that validator's, byte for byte
 //! sweep                    one sweeper pass (a systemd timer runs it every minute)
 //! replay <dir> <router>    replay a dead router's spool, then mark it replayed
 //! reconcile                recompute every wallet and miner balance; exit 1 on any difference
@@ -29,9 +33,10 @@ use sn46_ledger::account::{Deposit, DepositKind, Deposited};
 use sn46_ledger::{Ledger, LedgerError};
 use sn46_log::Level;
 use sn46_log::sink::Logger;
-use sn46_types::ids::{CustomerId, RouterInstance, UnixMillis};
+use sn46_types::ids::{CustomerId, Hotkey, RouterInstance, UnixMillis};
 
-const USAGE: &str = "usage: sn46-ledger migrate | sweep | replay <spool dir> <router> \
+const USAGE: &str = "usage: sn46-ledger migrate [<reference validator hotkey>] | sweep \
+    | replay <spool dir> <router> \
     | reconcile | api \
     | import-relay <routerplus key file> <internal key file> <ceiling units> <canary key out> \
     | credit <customer id> <amount units> <reference>";
@@ -77,6 +82,11 @@ async fn run(url: &str, args: &[String], log: &Arc<Logger>) -> Result<bool, Ledg
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["migrate"] => {
             let ran = sn46_ledger::db::migrate(url).await?;
+            say(&format!("migrations applied: {ran}"));
+        }
+        ["migrate", reference] => {
+            let Ok(reference) = reference.parse::<Hotkey>() else { return Ok(false) };
+            let ran = sn46_ledger::db::migrate_seeding(url, &reference).await?;
             say(&format!("migrations applied: {ran}"));
         }
         ["sweep"] => {

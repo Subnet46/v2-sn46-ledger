@@ -135,7 +135,7 @@ async fn reconcile_is_clean_after_traffic_and_finds_every_tampered_number() {
     // it moved to uid 6 is not an overpayment; 0.1 more is.
     let payout = |epoch: u64, uid: u16, credited: u64| {
         format!(
-            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, {uid}, decode(repeat('07', 32), 'hex'), {credited}, {credited}, 0, 0, decode(repeat('00', 32), 'hex'))"
+            "INSERT INTO validator.epoch_payouts VALUES (decode(repeat('0a', 32), 'hex'), {epoch}, {uid}, decode(repeat('07', 32), 'hex'), {credited}, {credited}, 0, 0, 0, decode(repeat('00', 32), 'hex'))"
         )
     };
     db.sql(&payout(1, 6, 3 * USD / 2)).await.unwrap();

@@ -155,7 +155,34 @@ pub mod validator {
         }
     }
     diesel::table! {
-        validator.epoch_payouts (epoch, hotkey) {
+        validator.epoch_work (epoch) {
+            epoch -> BigInt,
+            from_seq -> BigInt,
+            to_seq -> BigInt,
+            rows_count -> BigInt,
+            blob -> Bytea,
+            sha256 -> Bytea,
+            built_ms -> BigInt,
+        }
+    }
+    diesel::table! {
+        validator.bindings (hotkey) {
+            hotkey -> Bytea,
+            signer_key -> Bytea,
+            auditor_key -> Bytea,
+            generation -> BigInt,
+            bound_ms -> BigInt,
+        }
+    }
+    diesel::table! {
+        validator.reference (one) {
+            one -> Bool,
+            hotkey -> Bytea,
+        }
+    }
+    diesel::table! {
+        validator.epoch_payouts (validator, epoch, hotkey) {
+            validator -> Bytea,
             epoch -> BigInt,
             uid -> Integer,
             hotkey -> Bytea,
@@ -163,21 +190,29 @@ pub mod validator {
             credited -> BigInt,
             carried -> BigInt,
             dust_written_off -> BigInt,
+            /// NULL on a line from before the counts were stored: it counts from zero.
+            idle_epochs -> Nullable<BigInt>,
             summary_hash -> Bytea,
         }
     }
     diesel::table! {
-        validator.summaries (epoch) {
+        validator.summaries (validator, epoch) {
+            validator -> Bytea,
             epoch -> BigInt,
             hash -> Bytea,
             previous -> Nullable<Bytea>,
             bytes -> Bytea,
             signer_sig -> Bytea,
+            /// With `previous_epoch` and `previous`: the summary this one continues, which may
+            /// be another validator's (the reference's). All three or none.
+            previous_validator -> Nullable<Bytea>,
+            previous_epoch -> Nullable<BigInt>,
         }
     }
     diesel::table! {
         validator.audit_verdicts (id) {
             id -> BigInt,
+            validator -> Bytea,
             epoch -> BigInt,
             hash -> Bytea,
             ok -> Bool,
@@ -186,4 +221,23 @@ pub mod validator {
             at_ms -> BigInt,
         }
     }
+    diesel::table! {
+        validator.commits (validator, epoch) {
+            validator -> Bytea,
+            epoch -> BigInt,
+            row_hash -> Bytea,
+            reveal_round -> BigInt,
+            commit_block -> Nullable<BigInt>,
+        }
+    }
+    diesel::allow_tables_to_appear_in_same_query!(
+        epoch_watermarks,
+        epoch_work,
+        bindings,
+        reference,
+        epoch_payouts,
+        summaries,
+        audit_verdicts,
+        commits,
+    );
 }

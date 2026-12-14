@@ -308,9 +308,11 @@ async fn the_public_miners_page_needs_no_token_and_shows_only_miner_totals() {
     db.sql(&format!("INSERT INTO validator.epoch_watermarks VALUES (2, 4, {})", at - 60_000))
         .await
         .unwrap();
+    let ours = "\\x".to_string() + &"0a".repeat(32);
     for (epoch, credited) in [(1, 40), (2, 50)] {
         db.sql(&format!(
-            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, 5, '{hotkey}', 0, {credited}, 0, 0, '{}')",
+            "INSERT INTO validator.epoch_payouts VALUES ('{ours}', {epoch}, 5, '{hotkey}', 0, \
+             {credited}, 0, 0, 0, '{}')",
             "\\x".to_string() + &"00".repeat(32)
         ))
         .await
@@ -430,6 +432,11 @@ async fn a_miners_earnings_are_its_own_and_add_up() {
     // claim (the miner keeps it; it pays nothing down) and carries nothing; 3 claims 90, is
     // credited nothing, writes off 5 as dust and carries 85. The hedge's loser is not settled.
     let lines = [(1, 90, 30, 60, 0), (2, 150, 170, 0, 0), (3, 90, 0, 85, 5)];
+    // The lines are our own validator's: the reference.
+    let ours = "0a".repeat(32);
+    db.sql(&format!("INSERT INTO validator.reference (hotkey) VALUES (decode('{ours}', 'hex'))"))
+        .await
+        .unwrap();
     for (epoch, claim, credited, carried, dust) in lines {
         db.sql(&format!(
             "INSERT INTO validator.epoch_watermarks SELECT {epoch}, ledger_seq, 0 FROM \
@@ -439,8 +446,9 @@ async fn a_miners_earnings_are_its_own_and_add_up() {
         .await
         .unwrap();
         db.sql(&format!(
-            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, 5, decode('{mine}', 'hex'), \
-             {claim}, {credited}, {carried}, {dust}, decode(repeat('00', 32), 'hex'))"
+            "INSERT INTO validator.epoch_payouts VALUES (decode('{ours}', 'hex'), {epoch}, 5, \
+             decode('{mine}', 'hex'), {claim}, {credited}, {carried}, {dust}, 0, \
+             decode(repeat('00', 32), 'hex'))"
         ))
         .await
         .unwrap();

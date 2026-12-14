@@ -1081,6 +1081,11 @@ async fn a_second_validator_settled_further_does_not_move_our_miners_balance() {
     };
     assert_eq!((credited(5), credited(6), credited(7)), ("1420".into(), "0".into(), "500".into()));
 
+    // And through reconcile: paying within the settlements is no overpayment because another
+    // validator also paid.
+    let found = db.ledger.reconcile().await.unwrap();
+    assert_eq!(found.miners_overpaid, vec![C], "777 of 500, by the other validator alone");
+
     // When ours settles epoch 4, the balance moves: by our line, at our watermark.
     settle(&db, c, 9, (A, 5), 70).await;
     db.as_role("sn46_feed", &line(OURS, 4, (A, 5), (50, 40))).await.unwrap();

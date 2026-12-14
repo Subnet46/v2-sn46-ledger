@@ -133,15 +133,20 @@ async fn reconcile_is_clean_after_traffic_and_finds_every_tampered_number() {
     .unwrap();
     // Miners by hotkey (Codex pass 2, 4): hotkey 7.. is owed 1.5 (earned as uid 5). Paid 1.5 after
     // it moved to uid 6 is not an overpayment; 0.1 more is.
-    let payout = |epoch: u64, uid: u16, credited: u64| {
+    let payout = |validator: &str, epoch: u64, uid: u16, credited: u64| {
         format!(
-            "INSERT INTO validator.epoch_payouts VALUES (decode(repeat('0a', 32), 'hex'), {epoch}, {uid}, decode(repeat('07', 32), 'hex'), {credited}, {credited}, 0, 0, 0, decode(repeat('00', 32), 'hex'))"
+            "INSERT INTO validator.epoch_payouts VALUES (decode(repeat('{validator}', 32), 'hex'), {epoch}, {uid}, decode(repeat('07', 32), 'hex'), {credited}, {credited}, 0, 0, 0, decode(repeat('00', 32), 'hex'))"
         )
     };
-    db.sql(&payout(1, 6, 3 * USD / 2)).await.unwrap();
+    db.sql(&payout("0a", 1, 6, 3 * USD / 2)).await.unwrap();
     assert!(db.ledger.reconcile().await.unwrap().clean(), "a UID change is not an overpayment");
-    db.sql(&payout(2, 6, USD / 10)).await.unwrap();
+    // A second validator paying the same work is its own payout, not more of ours.
+    db.sql(&payout("0b", 1, 6, 3 * USD / 2)).await.unwrap();
+    assert!(db.ledger.reconcile().await.unwrap().clean(), "validators are checked one by one");
+    db.sql(&payout("0a", 2, 6, USD / 10)).await.unwrap();
     assert_eq!(db.ledger.reconcile().await.unwrap().miners_overpaid, vec![[7u8; 32]]);
+    db.sql(&payout("0b", 2, 6, USD / 10)).await.unwrap();
+    assert_eq!(db.ledger.reconcile().await.unwrap().miners_overpaid, vec![[7u8; 32]], "named once");
     db.finish().await;
 }
 

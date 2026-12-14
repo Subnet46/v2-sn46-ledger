@@ -17,7 +17,7 @@ use sn46_types::ids::Hotkey;
 use sn46_types::record::{Body, SpoolRecord};
 
 use crate::schema::ledger::settlements;
-use crate::schema::validator::{epoch_payouts, epoch_watermarks};
+use crate::schema::validator::{epoch_payouts, epoch_watermarks, reference};
 use crate::{Ledger, LedgerError};
 
 /// Settlements read per query.
@@ -93,6 +93,8 @@ pub struct MinerBook {
     epochs_done: i64,
     /// The last refresh read everything there was to read.
     caught_up: bool,
+    /// The validator whose payout lines are counted: the reference, ours.
+    reference: Option<Vec<u8>>,
 }
 
 impl Default for MinerBook {
@@ -112,6 +114,7 @@ impl MinerBook {
             gap: None,
             epochs_done: -1,
             caught_up: false,
+            reference: None,
         }
     }
 
@@ -214,7 +217,22 @@ impl MinerBook {
         conn: &mut diesel_async::AsyncPgConnection,
         now_ms: i64,
     ) -> Result<bool, LedgerError> {
+        // Several validators keep payout lines; the page shows the reference validator's.
+        let ours: Option<Vec<u8>> =
+            reference::table.select(reference::hotkey).first(conn).await.optional()?;
+        let Some(ours) = ours else { return Ok(true) };
+        if self.reference.as_ref() != Some(&ours) {
+            // Another reference: its credits replace the old one's, so the book starts over
+            // (settlements are read again from the first; the page says it is catching up).
+            if self.reference.is_some() {
+                *self = Self::new();
+                self.reference = Some(ours);
+                return Ok(false);
+            }
+            self.reference = Some(ours.clone());
+        }
         let lines: Vec<(i64, i32, Vec<u8>, i64)> = epoch_payouts::table
+            .filter(epoch_payouts::validator.eq(&ours))
             .filter(epoch_payouts::epoch.gt(self.epochs_done))
             .order(epoch_payouts::epoch)
             .limit(PAYOUT_ROWS_MAX)

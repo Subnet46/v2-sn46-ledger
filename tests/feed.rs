@@ -1069,6 +1069,18 @@ async fn a_second_validator_settled_further_does_not_move_our_miners_balance() {
     for (miner, was) in [A, B, C].into_iter().zip(&ours) {
         assert_eq!(&earnings(&db, miner).await, was, "another validator's lines are not ours");
     }
+    // The same fixture through the public page: it counts our lines.
+    let mut book = sn46_ledger::miners::MinerBook::new();
+    let now = i64::try_from(NOW).unwrap();
+    book.refresh(&db.ledger, now).await.unwrap();
+    let page = book.json(now);
+    let credited = |uid: u64| {
+        let miners = page["miners"].as_array().unwrap();
+        let miner = miners.iter().find(|m| m["uid"] == uid).unwrap();
+        miner["all_time"]["credited_units"].clone()
+    };
+    assert_eq!((credited(5), credited(6), credited(7)), ("1420".into(), "0".into(), "500".into()));
+
     // When ours settles epoch 4, the balance moves: by our line, at our watermark.
     settle(&db, c, 9, (A, 5), 70).await;
     db.as_role("sn46_feed", &line(OURS, 4, (A, 5), (50, 40))).await.unwrap();

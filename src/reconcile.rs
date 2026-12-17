@@ -236,8 +236,10 @@ async fn miners_overpaid(
         .into_iter()
         .filter_map(|(hotkey, s)| Some((hotkey?, numeric(s).ok()?)))
         .collect();
+    // Each validator pays from the same settlements, so each is checked on its own: one paying
+    // past them overpays, however the others did.
     let paid: Vec<(Vec<u8>, Option<PgNumeric>, Option<PgNumeric>)> = epoch_payouts::table
-        .group_by(epoch_payouts::hotkey)
+        .group_by((epoch_payouts::validator, epoch_payouts::hotkey))
         .select((
             epoch_payouts::hotkey,
             diesel::dsl::sum(epoch_payouts::credited),
@@ -255,5 +257,8 @@ async fn miners_overpaid(
             );
         }
     }
+    // One entry for a hotkey two validators overpaid.
+    over.sort_unstable();
+    over.dedup();
     Ok(over)
 }

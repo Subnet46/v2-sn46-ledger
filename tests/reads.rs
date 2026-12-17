@@ -308,9 +308,14 @@ async fn the_public_miners_page_needs_no_token_and_shows_only_miner_totals() {
     db.sql(&format!("INSERT INTO validator.epoch_watermarks VALUES (2, 4, {})", at - 60_000))
         .await
         .unwrap();
-    for (epoch, credited) in [(1, 40), (2, 50)] {
+    let ours = "\\x".to_string() + &"0a".repeat(32);
+    let other = "\\x".to_string() + &"0b".repeat(32);
+    db.sql(&format!("INSERT INTO validator.reference (hotkey) VALUES ('{ours}')")).await.unwrap();
+    // Our validator's lines count; another validator's lines for the same epochs never do.
+    for (validator, epoch, credited) in [(&ours, 1, 40), (&ours, 2, 50), (&other, 2, 999)] {
         db.sql(&format!(
-            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, 5, '{hotkey}', 0, {credited}, 0, 0, '{}')",
+            "INSERT INTO validator.epoch_payouts VALUES ('{validator}', {epoch}, 5, '{hotkey}', \
+             0, {credited}, 0, 0, 0, '{}')",
             "\\x".to_string() + &"00".repeat(32)
         ))
         .await
@@ -388,6 +393,46 @@ async fn the_miner_book_counts_a_late_commit_once_and_gives_a_gap_up_after_the_w
 /// What control reads for a miner's own earnings page, through functions that answer for one
 /// hotkey: owed per day, provider and model, the balance (paid, written off, queued, pending) and
 /// the payout lines; control's role reads no payout table and no other miner's rows.
+/// When control names another reference validator, the book counts its payout lines alone,
+/// never on top of the previous one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_miner_book_starts_over_when_the_reference_changes() {
+    let Some(db) = TestDb::new("reads_miner_reference").await else { return };
+    let c = prepaid(&db, USD).await;
+    let t: i64 = 1_800_000_000_000;
+    let at = u64::try_from(t).unwrap();
+    db.ledger
+        .settle_batch(&[(Seq::new(1), rec(1, c, at, Some(5)))], UnixMillis::new(at))
+        .await
+        .unwrap();
+    db.sql(&format!("INSERT INTO validator.epoch_watermarks VALUES (1, 1, {t})")).await.unwrap();
+    let key = |b: &str| "\\x".to_string() + &b.repeat(32);
+    let (a, b) = (key("0a"), key("0b"));
+    for (validator, credited) in [(&a, 40), (&b, 7)] {
+        db.sql(&format!(
+            "INSERT INTO validator.epoch_payouts VALUES ('{validator}', 1, 5, '{}', 0, {credited}, \
+             0, 0, 0, '{}')",
+            key("07"),
+            key("00")
+        ))
+        .await
+        .unwrap();
+    }
+    db.sql(&format!("INSERT INTO validator.reference (hotkey) VALUES ('{a}')")).await.unwrap();
+    let mut book = MinerBook::new();
+    let all = |book: &MinerBook, field: &str| book.json(t)["miners"][0]["all_time"][field].clone();
+    book.refresh(&db.ledger, t).await.unwrap();
+    assert_eq!(all(&book, "credited_units"), "40");
+    db.sql(&format!("UPDATE validator.reference SET hotkey = '{b}'")).await.unwrap();
+    book.refresh(&db.ledger, t + 1_000).await.unwrap();
+    assert_eq!(book.json(t)["caught_up"], false, "it starts over");
+    book.refresh(&db.ledger, t + 2_000).await.unwrap();
+    assert_eq!(all(&book, "credited_units"), "7");
+    assert_eq!(all(&book, "requests"), 1, "settlements counted once");
+    assert_eq!(book.json(t)["caught_up"], true);
+    db.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_miners_earnings_are_its_own_and_add_up() {
     let Some(db) = TestDb::new("reads_miner_earnings").await else { return };
@@ -430,6 +475,11 @@ async fn a_miners_earnings_are_its_own_and_add_up() {
     // claim (the miner keeps it; it pays nothing down) and carries nothing; 3 claims 90, is
     // credited nothing, writes off 5 as dust and carries 85. The hedge's loser is not settled.
     let lines = [(1, 90, 30, 60, 0), (2, 150, 170, 0, 0), (3, 90, 0, 85, 5)];
+    // The lines are our own validator's: the reference.
+    let ours = "0a".repeat(32);
+    db.sql(&format!("INSERT INTO validator.reference (hotkey) VALUES (decode('{ours}', 'hex'))"))
+        .await
+        .unwrap();
     for (epoch, claim, credited, carried, dust) in lines {
         db.sql(&format!(
             "INSERT INTO validator.epoch_watermarks SELECT {epoch}, ledger_seq, 0 FROM \
@@ -439,8 +489,9 @@ async fn a_miners_earnings_are_its_own_and_add_up() {
         .await
         .unwrap();
         db.sql(&format!(
-            "INSERT INTO validator.epoch_payouts VALUES ({epoch}, 5, decode('{mine}', 'hex'), \
-             {claim}, {credited}, {carried}, {dust}, decode(repeat('00', 32), 'hex'))"
+            "INSERT INTO validator.epoch_payouts VALUES (decode('{ours}', 'hex'), {epoch}, 5, \
+             decode('{mine}', 'hex'), {claim}, {credited}, {carried}, {dust}, 0, \
+             decode(repeat('00', 32), 'hex'))"
         ))
         .await
         .unwrap();

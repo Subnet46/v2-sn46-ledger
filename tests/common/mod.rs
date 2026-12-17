@@ -11,8 +11,13 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use sn46_ledger::Ledger;
+use diesel_async::{AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, RunQueryDsl};
+use diesel_migrations::MigrationHarness;
+use sn46_ledger::db::MIGRATIONS;
+use sn46_ledger::{Ledger, LedgerError};
+
+/// The migration that keys the validator tables per validator, by its name.
+const FEED: &str = "validator_feed";
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -26,6 +31,51 @@ pub struct TestDb {
 impl TestDb {
     /// `None` (and SKIPPED on stderr) when no test database is configured.
     pub async fn new(test: &str) -> Option<Self> {
+        let db = Self::empty(test).await?;
+        sn46_ledger::db::migrate(&db.url).await.unwrap();
+        Some(db)
+    }
+
+    /// A database with today's validator tables: every migration before the one that keys them
+    /// per validator (`FEED`).
+    pub async fn before_feed(test: &str) -> Option<Self> {
+        let db = Self::empty(test).await?;
+        for role in sn46_ledger::db::ROLES {
+            // Roles are the cluster's: all but the newest exist after any earlier test.
+            let _ = db.sql(&format!("CREATE ROLE {role} NOLOGIN")).await;
+        }
+        let mut harness = AsyncMigrationHarness::new(db.raw().await);
+        tokio::task::block_in_place(|| {
+            let pending = harness.pending_migrations(MIGRATIONS).unwrap();
+            for migration in pending.iter().take_while(|m| !m.name().to_string().contains(FEED)) {
+                harness.run_migration(migration).unwrap();
+            }
+        });
+        Some(db)
+    }
+
+    /// Runs the pending migrations, with `reference` as the reference validator's public key.
+    pub async fn up(&self, reference: Option<[u8; 32]>) -> Result<usize, LedgerError> {
+        match reference {
+            Some(key) => {
+                sn46_ledger::db::migrate_seeding(&self.url, &Hotkey::from_public_key(key)).await
+            }
+            None => sn46_ledger::db::migrate(&self.url).await,
+        }
+    }
+
+    /// Reverts the feed migration, the newest applied.
+    pub async fn down(&self) -> Result<(), String> {
+        let mut harness = AsyncMigrationHarness::new(self.raw().await);
+        tokio::task::block_in_place(|| {
+            let applied = harness.applied_migrations().unwrap();
+            let newest = applied.iter().map(ToString::to_string).max().unwrap();
+            assert!(newest.starts_with("20261214"), "the feed migration is applied: {newest}");
+            harness.revert_last_migration(MIGRATIONS).map(|_| ()).map_err(|e| e.to_string())
+        })
+    }
+
+    async fn empty(test: &str) -> Option<Self> {
         let Ok(admin) = std::env::var("SN46_LEDGER_TEST_URL") else {
             eprintln!("SKIPPED {test}: SN46_LEDGER_TEST_URL is not set");
             return None;
@@ -40,7 +90,6 @@ impl TestDb {
         diesel::sql_query(format!("CREATE DATABASE {name}")).execute(&mut conn).await.unwrap();
         let (base, _) = admin.rsplit_once('/').unwrap();
         let url = format!("{base}/{name}");
-        sn46_ledger::db::migrate(&url).await.unwrap();
         let ledger = Ledger::connect(&url, 32).unwrap();
         Some(Self { ledger, url, admin, name })
     }
@@ -91,6 +140,18 @@ impl TestDb {
         rows[0].v
     }
 
+    /// The rows of a query returning one TEXT column named `v`, in its order.
+    pub async fn lines(&self, query: &str) -> Vec<String> {
+        #[derive(diesel::QueryableByName)]
+        struct V {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            v: String,
+        }
+        let mut conn = self.raw().await;
+        let rows: Vec<V> = diesel::sql_query(query).load(&mut conn).await.unwrap();
+        rows.into_iter().map(|row| row.v).collect()
+    }
+
     /// Drops the database. Call at the end of a test; a failed test leaves it for inspection.
     pub async fn finish(self) {
         drop(self.ledger);
@@ -131,6 +192,8 @@ pub struct Rec {
     /// The router's expected cached tokens (reference cards, ADR 0027).
     pub expected_cached: u64,
     pub model: Model,
+    /// The miner's hotkey, as its public key.
+    pub hotkey: [u8; 32],
 }
 
 impl Default for Rec {
@@ -150,6 +213,7 @@ impl Default for Rec {
             speed: None,
             expected_cached: 0,
             model: Model::DeepSeekV41Flash,
+            hotkey: [7; 32],
         }
     }
 }
@@ -162,7 +226,7 @@ impl Rec {
             Some(uid) => (
                 Payee::Uid(Uid::new(uid)),
                 Some(SlotId {
-                    hotkey: Hotkey::from_public_key([7; 32]),
+                    hotkey: Hotkey::from_public_key(self.hotkey),
                     no: SlotNo::new(1).unwrap(),
                 }),
             ),

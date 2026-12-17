@@ -25,6 +25,7 @@ async fn no_role_may_update_or_delete_an_append_only_table() {
         "validator.epoch_watermarks",
         "validator.summaries",
         "validator.audit_verdicts",
+        "validator.epoch_work",
     ];
     for role in sn46_ledger::db::ROLES {
         for table in tables {
@@ -56,10 +57,10 @@ async fn the_router_role_cannot_touch_customers_keys_or_deposits() {
     db.as_role("sn46_router", "UPDATE ledger.wallets SET leased = leased WHERE false")
         .await
         .unwrap();
-    db.as_role("sn46_validator", "INSERT INTO validator.epoch_watermarks VALUES (1, 0, 0)")
+    db.as_role("sn46_feed", "INSERT INTO validator.epoch_watermarks VALUES (1, 0, 0)")
         .await
         .unwrap();
-    db.as_role("sn46_audit", "INSERT INTO validator.audit_verdicts (epoch, hash, ok, reason, auditor_sig, at_ms) VALUES (1, decode(repeat('00', 32), 'hex'), true, '', '', 0)")
+    db.as_role("sn46_feed", "INSERT INTO validator.audit_verdicts (validator, epoch, hash, ok, reason, auditor_sig, at_ms) VALUES (decode(repeat('0a', 32), 'hex'), 1, decode(repeat('00', 32), 'hex'), true, '', '', 0)")
         .await
         .unwrap();
     db.as_role("sn46_api", "INSERT INTO ledger.customers VALUES (9, 9, 'prepaid', 0)")
@@ -69,10 +70,87 @@ async fn the_router_role_cannot_touch_customers_keys_or_deposits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn validators_hold_no_grant_and_the_feed_reads_no_customer() {
+    // Validators reach the ledger through control's endpoint (ADR 0026): their old roles can
+    // read nothing, and the endpoint's role reads settlements but not who the customers are.
+    let Some(db) = TestDb::new("feed_role").await else { return };
+    for role in ["sn46_validator", "sn46_audit"] {
+        for statement in [
+            "SELECT 1 FROM ledger.settlements",
+            "SELECT 1 FROM ledger.rate_cards",
+            "SELECT 1 FROM ledger.refunds",
+            "SELECT 1 FROM validator.summaries",
+            "SELECT 1 FROM validator.epoch_watermarks",
+            "SELECT 1 FROM validator_legacy.summaries",
+            "SELECT 1 FROM ledger.customers",
+        ] {
+            assert!(db.as_role(role, statement).await.is_err(), "{role}: {statement}");
+        }
+    }
+    // No grant at all (Codex review): the two roles held the schemas still, and the old tables
+    // took their grants along into `validator_legacy`, the public API's on the payout lines too.
+    let granted = |whom: &str| {
+        format!(
+            "SELECT count(*) AS v FROM (\
+             SELECT n.nspname, a.grantee, n.nspowner FROM pg_namespace n, aclexplode(n.nspacl) a \
+             UNION ALL SELECT n.nspname, a.grantee, c.relowner FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a \
+             UNION ALL SELECT n.nspname, a.grantee, c.relowner FROM pg_attribute t \
+             JOIN pg_class c ON c.oid = t.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(t.attacl) a \
+             UNION ALL SELECT n.nspname, a.grantee, p.proowner FROM pg_proc p \
+             JOIN pg_namespace n ON n.oid = p.pronamespace, aclexplode(p.proacl) a\
+             ) g (schema, grantee, owner) WHERE {whom}"
+        )
+    };
+    let retired = "pg_get_userbyid(g.grantee) IN ('sn46_validator', 'sn46_audit')";
+    assert_eq!(db.value(&granted(retired)).await, 0);
+    let legacy = "g.schema = 'validator_legacy' AND g.grantee <> g.owner";
+    assert_eq!(db.value(&granted(legacy)).await, 0);
+    let ours = "pg_get_userbyid(g.grantee) = 'sn46_feed'";
+    assert!(db.value(&granted(ours)).await > 0, "the query sees grants");
+    for statement in [
+        "SELECT 1 FROM ledger.customers",
+        "SELECT 1 FROM ledger.keys",
+        "SELECT 1 FROM ledger.wallets",
+        "SELECT 1 FROM ledger.deposits",
+        "SELECT customer FROM ledger.settlements",
+        "SELECT charged FROM ledger.settlements",
+        "SELECT 1 FROM validator_legacy.summaries",
+        "UPDATE validator.summaries SET bytes = bytes WHERE false",
+        "UPDATE validator.epoch_watermarks SET to_seq = to_seq WHERE false",
+        "UPDATE validator.epoch_payouts SET idle_epochs = 0 WHERE false",
+        "UPDATE validator.commits SET row_hash = row_hash WHERE false",
+        "DELETE FROM validator.bindings WHERE false",
+    ] {
+        assert!(db.as_role("sn46_feed", statement).await.is_err(), "feed: {statement}");
+    }
+    // What the endpoint does: the miner side of the journal in order (and its top, for a
+    // watermark), the rate cards, a rebinding, the reference, a commit's landing block.
+    for statement in [
+        "SELECT ledger_seq, record FROM ledger.settlements WHERE payee_hotkey IS NOT NULL \
+         ORDER BY ledger_seq",
+        "SELECT max(ledger_seq) FROM ledger.settlements",
+        "SELECT body FROM ledger.rate_cards",
+        "UPDATE validator.bindings SET generation = generation WHERE false",
+        "UPDATE validator.reference SET hotkey = hotkey WHERE false",
+        "UPDATE validator.commits SET commit_block = 1 WHERE false",
+    ] {
+        db.as_role("sn46_feed", statement).await.unwrap();
+    }
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_api_role_reads_payout_lines_and_nothing_else_of_the_validator() {
     // The public miners page sums credited payouts by the epoch's close time.
     let Some(db) = TestDb::new("api_role_reads").await else { return };
-    for table in ["validator.epoch_payouts", "validator.epoch_watermarks", "ledger.refunds"] {
+    for table in [
+        "validator.epoch_payouts",
+        "validator.epoch_watermarks",
+        "validator.reference",
+        "ledger.refunds",
+    ] {
         db.as_role("sn46_api", &format!("SELECT 1 FROM {table}")).await.unwrap();
     }
     for statement in [
@@ -138,7 +216,7 @@ fn col(table: &str) -> &'static str {
         "ledger.rate_cards" => "loaded_ms",
         "validator.epoch_watermarks" => "recorded_ms",
         "validator.audit_verdicts" => "at_ms",
-        "validator.summaries" | "validator.epoch_payouts" => "epoch",
+        "validator.summaries" | "validator.epoch_payouts" | "validator.epoch_work" => "epoch",
         _ => unreachable!(),
     }
 }
@@ -159,16 +237,16 @@ async fn control_reads_the_settlements_timings_and_payee_hotkey_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_validator_reads_rate_cards_and_one_uid_may_carry_two_hotkeys_payout_lines() {
-    let Some(db) = TestDb::new("the_validator_reads_rate_cards").await else { return };
-    // The signer's close prices lines against the rate cards (signer Codex pass 1).
-    db.as_role("sn46_validator", "SELECT version FROM ledger.rate_cards").await.unwrap();
+async fn the_feed_reads_rate_cards_and_one_uid_may_carry_two_hotkeys_payout_lines() {
+    let Some(db) = TestDb::new("the_feed_reads_rate_cards").await else { return };
+    // The close prices lines against the rate cards (signer Codex pass 1).
+    db.as_role("sn46_feed", "SELECT version FROM ledger.rate_cards").await.unwrap();
     // A deregistered miner keeping a balance and the new holder of its UID: both lines land.
     for key in ["07", "08"] {
         db.as_role(
-            "sn46_validator",
+            "sn46_feed",
             &format!(
-                "INSERT INTO validator.epoch_payouts VALUES (1, 5, decode(repeat('{key}', 32), 'hex'), 1, 0, 1, 0, decode(repeat('00', 32), 'hex'))"
+                "INSERT INTO validator.epoch_payouts VALUES (decode(repeat('0a', 32), 'hex'), 1, 5, decode(repeat('{key}', 32), 'hex'), 1, 0, 1, 0, 0, decode(repeat('00', 32), 'hex'))"
             ),
         )
         .await
